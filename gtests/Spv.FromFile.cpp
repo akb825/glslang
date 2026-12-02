@@ -53,6 +53,7 @@ struct IoMapData {
     int baseSsboBinding;
     bool autoMapBindings;
     bool flattenUniforms;
+    bool relaxSetBindingLimits;
 };
 
 std::string FileNameAsCustomTestSuffixIoMap(
@@ -65,7 +66,9 @@ std::string FileNameAsCustomTestSuffixIoMap(
 }
 
 using CompileVulkanToSpirvTest = GlslangTest<::testing::TestWithParam<std::string>>;
+using CompileVulkanToSpirvRelaxSetBindingLimitsTest = GlslangTest<::testing::TestWithParam<std::string>>;
 using CompileVulkanToSpirvTestNoLink = GlslangTest<::testing::TestWithParam<std::string>>;
+using CompileToSpirv14TestNoLink = GlslangTest<::testing::TestWithParam<std::string>>;
 using CompileVulkanToSpirvDeadCodeElimTest = GlslangTest<::testing::TestWithParam<std::string>>;
 using CompileVulkan1_1ToSpirvTest = GlslangTest<::testing::TestWithParam<std::string>>;
 using CompileToSpirv14Test = GlslangTest<::testing::TestWithParam<std::string>>;
@@ -86,6 +89,24 @@ using CompileUpgradeTextureToSampledTextureAndDropSamplersTest = GlslangTest<::t
 using GlslSpirvDebugInfoTest = GlslangTest<::testing::TestWithParam<std::string>>;
 using GlslNonSemanticShaderDebugInfoTest = GlslangTest<::testing::TestWithParam<std::string>>;
 using GlslNonSemanticShaderDebugInfoVulkanLatestTest = GlslangTest<::testing::TestWithParam<std::string>>;
+using GlslSplitBarrierEXTTest = GlslangTest<::testing::TestWithParam<std::string>>;
+
+#if ENABLE_OPT
+using CooperativeMatrixSelection = GlslangTest<::testing::TestWithParam<std::string>>;
+
+TEST_P(CooperativeMatrixSelection, FromFile)
+{
+    options().optimizeSize = true;
+    options().validate = false;
+    loadFileCompileAndCheck(GlobalTestSettings.testRoot, GetParam(), Source::GLSL, Semantics::Vulkan,
+                            glslang::EShTargetVulkan_1_1, glslang::EShTargetSpv_1_4, Target::Spv, true, "",
+                            "/baseResults/", true);
+}
+
+INSTANTIATE_TEST_SUITE_P(CooperativeMatrix, CooperativeMatrixSelection,
+                         ::testing::Values("spv.coopmatKHR_select.comp"),
+                         FileNameAsCustomTestSuffix);
+#endif
 
 // Compiling GLSL to SPIR-V under Vulkan semantics. Expected to successfully
 // generate SPIR-V.
@@ -96,6 +117,15 @@ TEST_P(CompileVulkanToSpirvTest, FromFile)
                             Target::Spv);
 }
 
+TEST_P(CompileVulkanToSpirvRelaxSetBindingLimitsTest, FromFile)
+{
+    loadFileCompileAndCheckWithOptions(GlobalTestSettings.testRoot, GetParam(),
+                                       Source::GLSL, Semantics::Vulkan,
+                                       glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
+                                       Target::Spv, true, "", "/baseResults/",
+                                       EShMsgRelaxSetBindingLimits);
+}
+
 // Compiling GLSL to SPIR-V under Vulkan semantics without linking. Expected to successfully generate SPIR-V.
 TEST_P(CompileVulkanToSpirvTestNoLink, FromFile)
 {
@@ -104,6 +134,14 @@ TEST_P(CompileVulkanToSpirvTestNoLink, FromFile)
     // TODO(ncesario) make sure this is actually necessary
     loadFileCompileAndCheck(GlobalTestSettings.testRoot, GetParam(), Source::GLSL, Semantics::Vulkan,
                             glslang::EShTargetVulkan_1_3, glslang::EShTargetSpv_1_0, Target::Spv);
+}
+
+// Compiling GLSL to SPIR-V 1.4 without linking, for features that require SPIR-V 1.4.
+TEST_P(CompileToSpirv14TestNoLink, FromFile)
+{
+    options().compileOnly = true;
+    loadFileCompileAndCheck(GlobalTestSettings.testRoot, GetParam(), Source::GLSL, Semantics::Vulkan,
+                            glslang::EShTargetVulkan_1_3, glslang::EShTargetSpv_1_4, Target::Spv);
 }
 
 TEST_P(CompileVulkanToSpirvDeadCodeElimTest, FromFile)
@@ -189,7 +227,8 @@ TEST_P(HlslIoMap, FromFile)
                                  GetParam().baseUboBinding,
                                  GetParam().baseSsboBinding,
                                  GetParam().autoMapBindings,
-                                 GetParam().flattenUniforms);
+                                 GetParam().flattenUniforms,
+                                 GetParam().relaxSetBindingLimits);
 }
 
 // GLSL-level Vulkan semantics tests.
@@ -204,7 +243,8 @@ TEST_P(GlslIoMap, FromFile)
                                  GetParam().baseUboBinding,
                                  GetParam().baseSsboBinding,
                                  GetParam().autoMapBindings,
-                                 GetParam().flattenUniforms);
+                                 GetParam().flattenUniforms,
+                                 GetParam().relaxSetBindingLimits);
 }
 
 // Compiling GLSL to SPIR-V under Vulkan semantics (QCOM extensions enabled).
@@ -285,6 +325,13 @@ TEST_P(GlslNonSemanticShaderDebugInfoVulkanLatestTest, FromFile)
                             "/baseResults/", false, true, true);
 }
 
+TEST_P(GlslSplitBarrierEXTTest, FromFile)
+{
+    loadFileCompileAndCheck(GlobalTestSettings.testRoot, GetParam(), Source::GLSL, Semantics::Vulkan,
+                            glslang::EShTargetVulkan_1_4, glslang::EShTargetSpv_1_6, Target::Spv, true, "",
+                            "/baseResults/", false, true, true);
+}
+
 // clang-format off
 INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileVulkanToSpirvTest,
@@ -302,6 +349,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.for-nobody.vert",
         "spv.while-continue-break.vert",
         "spv.while-simple.vert",
+        "spv.pragma.stdgl.oob.vert",
         // vulkan-specific tests
         "rayQuery.rgen",
         "rayQuery-no-cse.rgen",
@@ -315,11 +363,14 @@ INSTANTIATE_TEST_SUITE_P(
         "rayQuery-global.rgen",
         "rayQuery-types.comp",
         "rayQuery-OpConvertUToAccelerationStructureKHR.comp",
+        "rayQuery-opacityMicromap.comp",
         "spv.set.vert",
         "spv.double.comp",
         "spv.100ops.frag",
         "spv.130.frag",
         "spv.140.frag",
+        "spv.140.location.frag",
+        "spv.140.location.vert",
         "spv.150.geom",
         "spv.150.vert",
         "spv.16bitstorage.frag",
@@ -328,19 +379,26 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.16bitstorage_Error-int.frag",
         "spv.16bitstorage-uint.frag",
         "spv.16bitstorage_Error-uint.frag",
+        "spv.16bitstorage-constructors.frag",
         "spv.300BuiltIns.vert",
         "spv.300layout.frag",
         "spv.300layout.vert",
         "spv.300layoutp.vert",
         "spv.310.comp",
         "spv.310.bitcast.frag",
+        "spv.320.clipCullDistance.vert",
+        "spv.320.clipCullDistance.frag",
+        "spv.320.clipCullDistanceWarn.vert",
         "spv.330.geom",
+        "spv.330.location.frag",
+        "spv.330.location.vert",
         "spv.400.frag",
         "spv.400.tesc",
         "spv.400.tese",
         "spv.420.geom",
         "spv.430.frag",
         "spv.430.vert",
+        "spv.440.cullDistance.vert",
         "spv.450.tesc",
         "spv.450.geom",
         "spv.450.noRedecl.tesc",
@@ -350,7 +408,9 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.8bitstorage_Error-uint.frag",
         "spv.8bitstorage-ubo.vert",
         "spv.8bitstorage-ssbo.vert",
+        "spv.8bitstorage-constructors.frag",
         "spv.8bit-16bit-construction.frag",
+        "spv.8bit-16bit-int-construction.frag",
         "spv.accessChain.frag",
         "spv.aggOps.frag",
         "spv.always-discard.frag",
@@ -385,9 +445,16 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.bufferhandle23.frag",
         "spv.bufferhandle24.frag",
         "spv.bufferhandle25.frag",
+        "spv.bufferhandle26.frag",
+        "spv.bufferhandle27.frag",
+        "spv.bufferhandle28_Errors.frag",
         "spv.bufferhandleRuntimeArray.frag",
         "spv.bufferhandleUvec2.frag",
+        "spv.bufferhandleSwizzle.frag",
         "spv.bufferhandle_Error.frag",
+        "spv.bufferReferenceForwardDecl.comp",
+        "spv.bufferReferenceNestedStruct.comp",
+        "spv.bufferReferenceWriteonlyRvalue.frag",
         "spv.builtInXFB.vert",
         "spv.conditionalDemote.frag",
         "spv.conditionalDiscard.frag",
@@ -407,6 +474,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.depthUnchanged.frag",
         "spv.discard-dce.frag",
         "spv.doWhileLoop.frag",
+        "spv.derivative.float16.frag",
         "spv.earlyReturnDiscard.frag",
         "spv.expect_assume.assumeEXT.comp",
         "spv.expect_assume.expectEXT.comp",
@@ -433,6 +501,8 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.fsi_Error.frag",
         "spv.fullyCovered.frag",
         "spv.functionCall.frag",
+        "spv.functionControlAttributes.frag",
+        "spv.functionControlAttributes.error.frag",
         "spv.functionNestedOpaque.vert",
         "spv.functionSemantics.frag",
         "spv.functionParameterTypes.frag",
@@ -445,26 +515,35 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.int64.frag",
         "spv.intOps.vert",
         "spv.intrinsicsDebugBreak.frag",
+        "spv.intrinsicsRedeclareBlockMember.error.vert",
         "spv.intrinsicsSpirvByReference.vert",
         "spv.intrinsicsSpirvDecorate.frag",
         "spv.intrinsicsSpirvDecorateId.comp",
         "spv.intrinsicsSpirvDecorateString.comp",
         "spv.intrinsicsSpirvExecutionMode.frag",
+        "spv.intrinsicsSpirvExecutionModeRepeatDecls.comp",
         "spv.intrinsicsSpirvInstruction.vert",
+        "spv.intrinsicsSpirvInstructionSetLiteral.comp",
         "spv.intrinsicsSpirvLiteral.vert",
+        "spv.intrinsicsSpirvRequirement.error.frag",
         "spv.intrinsicsSpirvStorageClass.rchit",
         "spv.intrinsicsSpirvType.rgen",
         "spv.intrinsicsSpirvTypeLocalVar.vert",
+        "spv.intrinsicsSpirvTypeSpecConstant.error.comp",
         "spv.intrinsicsSpirvTypeWithTypeSpecifier.vert",
+        "spv.intrinsicsStringConstructorError.vert",
         "spv.invariantAll.vert",
         "spv.layer.tese",
         "spv.layoutNested.vert",
+        "spv.layoutQualifierExpression.error.comp",
         "spv.length.frag",
         "spv.localAggregates.frag",
         "spv.loops.frag",
         "spv.loopsArtificial.frag",
         "spv.matFun.vert",
         "spv.matrix.frag",
+        "spv.matrix.float16.frag",
+        "spv.matrix.float64.frag",
         "spv.matrix2.frag",
         "spv.maximalReconvergence.vert",
         "spv.memoryQualifier.frag",
@@ -499,6 +578,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.sampleId.frag",
         "spv.samplePosition.frag",
         "spv.sampleMaskOverrideCoverage.frag",
+        "spv.samplerRect_Error.frag",
         "spv.scalarlayout.frag",
         "spv.scalarlayoutfloat16.frag",
         "spv.shaderBallot.comp",
@@ -551,12 +631,17 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.specConstantOp.int16.comp",
         "spv.specConstantOp.int8.comp",
         "spv.specConstantOp.float16.comp",
+        "spv.specConstantOp.logical.comp",
+        "spv.specConstantOp.uconvert.comp",
+        // Exercise heap offset promotion with SPIR-V 1.0.
+        "spv.structuredDescriptorHeap.Offset16Bit.comp",
         "spv.storageBuffer.vert",
         "spv.terminate.frag",
         "spv.subgroupUniformControlFlow.vert",
         "spv.subgroupSizeARB.frag",
         "spv.precise.tese",
         "spv.precise.tesc",
+        "spv.precise.dot.vert",
         "spv.viewportindex.tese",
         "spv.volatileAtomic.comp",
         "spv.vulkan100.subgroupArithmetic.comp",
@@ -564,6 +649,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.xfb.vert",
         "spv.xfb2.vert",
         "spv.xfb3.vert",
+        "spv.xfbArrayStrideImplicit.vert",
         "spv.samplerlessTextureFunctions.frag",
         "spv.smBuiltins.vert",
         "spv.smBuiltins.frag",
@@ -598,6 +684,19 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.tensorARM.read.comp",
         "spv.tensorARM.size.comp",
         "spv.tensorARM.unrequested_extension_types.comp",
+        "spv.no_input_attachment_index.frag",
+        "spv.no_input_attachment_index_fail.frag",
+        "spv.no_input_attachment_index_fail_2.frag",
+        "spv.no_input_attachment_index_fail_3.frag",
+    })),
+    FileNameAsCustomTestSuffix
+);
+
+INSTANTIATE_TEST_SUITE_P(
+    Glsl, CompileVulkanToSpirvRelaxSetBindingLimitsTest,
+    ::testing::ValuesIn(std::vector<std::string>({
+        "spv.relaxSetBindingLimits.frag",
+        "spv.relaxSetBindingLimits.negative.error.frag",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -606,6 +705,14 @@ INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileVulkanToSpirvTestNoLink,
     ::testing::ValuesIn(std::vector<std::string>({
         "spv.exportFunctions.comp",
+    })),
+    FileNameAsCustomTestSuffix
+);
+
+INSTANTIATE_TEST_SUITE_P(
+    Glsl, CompileToSpirv14TestNoLink,
+    ::testing::ValuesIn(std::vector<std::string>({
+        "spv.WorkgroupMemoryExplicitLayout.NoLink.comp",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -631,6 +738,7 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileVulkan1_1ToSpirvTest,
     ::testing::ValuesIn(std::vector<std::string>({
+        "spv.amdx.multiLevelAccelerationStructure.spirv13.Error.comp",
         "spv.1.3.8bitstorage-ubo.vert",
         "spv.1.3.8bitstorage-ssbo.vert",
         "spv.1.3.coopmat.comp",
@@ -639,13 +747,28 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.int8.frag",
         "spv.vulkan110.int16.frag",
         "spv.int32.frag",
-	"spv.bitops.int8int16.frag",
+        "spv.bitops.int8int16.frag",
         "spv.explicittypes.frag",
+        "spv.halfBitsToInt16.frag",
         "spv.float16NoRelaxed.vert",
         "spv.float32.frag",
         "spv.float64.frag",
+        "spv.bufferReference.memoryModel.block.comp",
+        "spv.bufferReference.memoryModel.unqualified.comp",
+        "spv.bufferReference.memoryModel.volatile.comp",
+        "spv.memoryQualifier.incdec.comp",
+        "spv.memoryQualifier.swizzleOut.comp",
+        "spv.memoryQualifier.swizzleReference.comp",
         "spv.memoryScopeSemantics.comp",
         "spv.memoryScopeSemantics_Error.comp",
+        "spv.memoryScopeSemantics.nonConstArg.comp",
+        "spv.splitBarrierMemoryScopeSemantics.comp",
+        "spv.splitBarrierArriveMemoryScopeSemantics_Error1.comp",
+        "spv.splitBarrierArriveMemoryScopeSemantics_Error2.comp",
+        "spv.splitBarrierArriveMemoryScopeSemantics_Error3.comp",
+        "spv.splitBarrierWaitMemoryScopeSemantics_Error1.comp",
+        "spv.splitBarrierWaitMemoryScopeSemantics_Error2.comp",
+        "spv.splitBarrierWaitMemoryScopeSemantics_Error3.comp",
         "spv.multiView.frag",
         "spv.queueFamilyScope.comp",
         "spv.RayGenShader11.rgen",
@@ -685,6 +808,8 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.subgroupExtendedTypesVote.comp",
         "spv.subgroupExtendedTypesVoteNeg.comp",
         "spv.vulkan110.storageBuffer.vert",
+        "spv.texture_implicit.comp",
+        "spv.es320.texture.comp",
 
         // These tests use the Vulkan memory model.
         "spv.bfloat16.comp",
@@ -702,6 +827,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.coopmatKHR_constructor.comp",
         "spv.coopmatKHR_constructorError.comp",
         "spv.coopmatKHR_matmuladd_Error.comp",
+        "spv.coopmatKHR_layoutError.comp",
         "spv.coopvec.comp",
         "spv.coopvec2.comp",
         "spv.coopvecloadstore.comp",
@@ -710,10 +836,15 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.coopvecStoreLocal.comp",
         "spv.coopvecTraining.comp",
         "spv.coopvecTraining_Error.comp",
+        "spv.coopvecBuiltinsConst.comp",
+        "spv.typeParameterStruct_Error.comp",
         "spv.intcoopmat.comp",
         "spv.intrinsicsInteractWithCoopMat.comp",
         "spv.longVector.comp",
         "spv.longVectorLiteral234.comp",
+        "spv.longVectorLength.comp",
+        "spv.longVectorArrayLength.comp",
+        "spv.longVectorFixedArrayLength.comp",
         "spv.longVectorMatMul.comp",
         "spv.longVectorNotReserved.comp",
         "spv.longVectorSpecConst.comp",
@@ -721,6 +852,8 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.longVectorBadParams.decls.comp",
         "spv.longVectorBadParams.constructors.comp",
         "spv.longVectorBadParams.constructors.as.type.comp",
+        "spv.longVectorBadParams.index.comp",
+        "spv.longVectorBadParams.mixedShape.comp",
         "spv.longVectorBuiltins.comp",
         "spv.longVectorBuiltinsfp16.comp",
         "spv.longVectorBuiltinsfp64.comp",
@@ -736,6 +869,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.longVectorBuiltinsError.comp",
         "spv.longVectorBuiltinsSpecConst.comp",
         "spv.longVectorBuiltinsSpecConstint32.comp",
+        "spv.longVectorBuiltinsConst.comp",
         "spv.longVectorBuiltinsSubgroup.comp",
         "spv.longVectorBuiltins.frag",
         "spv.longVectorStorage.comp",
@@ -743,7 +877,9 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.replicatespec.comp",
         "spv.atomicAdd.bufferReference.comp",
         "spv.nontemporalbuffer.frag",
+        "spv.nontemporalswizzle.frag",
         "spv.atomicFloat.comp",
+        "spv.qcom.multiple_wait_queues.comp",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -752,6 +888,7 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileToSpirv14Test,
     ::testing::ValuesIn(std::vector<std::string>({
+        "spv.bufferReference.memoryModel.shadercall.rgen",
         "spv.1.4.LoopControl.frag",
         "spv.1.4.NonWritable.frag",
         "spv.1.4.OpEntryPoint.frag",
@@ -766,6 +903,23 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.1.4.sparseTexture.frag",
         "spv.1.4.texture.frag",
         "spv.1.4.constructComposite.comp",
+        "rayQuery-opacityMicromapRayQueryMode.comp",
+        "rayQuery-opacityMicromapRayQueryMode.rgen",
+        "rayQuery-opacityMicromapRayQueryModeDefault.comp",
+        "rayQuery-opacityMicromapRayQueryModeRead.comp",
+        "rayQuery-opacityMicromapRayQueryModeTrue.comp",
+        "rayQuery-opacityMicromapRayQueryModeForce2State.comp",
+        "rayQuery-opacityMicromapRayQueryMode.Error.comp",
+        "rayQuery-opacityMicromapRayQueryModeNonConst.Error.comp",
+        "spv.amdx.mlas.rchit",
+        "spv.amdx.mlas.comp",
+        "spv.amdx.multiLevelAccelerationStructure.rchit",
+        "spv.amdx.multiLevelAccelerationStructure.rahit",
+        "spv.amdx.multiLevelAccelerationStructure.rint",
+        "spv.amdx.multiLevelAccelerationStructure.comp",
+        "spv.amdx.multiLevelAccelerationStructure.Error.rchit",
+        "spv.amdx.multiLevelAccelerationStructure.Error.rgen",
+        "spv.amdx.multiLevelAccelerationStructure.Error.comp",
         "spv.ext.AnyHitShader.rahit",
         "spv.ext.AnyHitShader_Errors.rahit",
         "spv.ext.ClosestHitShader.rchit",
@@ -803,18 +957,22 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.WorkgroupMemoryExplicitLayout.scalar.comp",
         "spv.khrComputeShaderDerivatives.comp",
         "spv.khrComputeShaderDerivatives2.comp",
+        "spv.khrComputeShaderDerivativesLayoutOrder.comp",
 
         // SPV_EXT_mesh_shader
         "spv.ext.meshShaderBuiltins.mesh",
         "spv.ext.meshShaderBuiltinsShadingRate.mesh",
+        "spv.ext.meshShaderOutputRead.error.mesh",
         "spv.ext.meshShaderRedeclBuiltins.mesh",
         "spv.ext.meshShaderTaskMem.mesh",
         "spv.ext.meshShaderUserDefined.mesh",
         "spv.ext.meshTaskShader.task",
         "spv.atomiAddEXT.error.mesh",
+        "spv.ext.meshTaskPayloadNoVariable.error.task",
         "spv.atomiAddEXT.task",
         "spv.460.subgroupEXT.task",
         "spv.460.subgroupEXT.mesh",
+        "spv.computeShaderDerivatives.mesh",
         "spv.khrComputeShaderDerivatives.task",
         "spv.khrComputeShaderDerivatives.mesh",
 
@@ -824,6 +982,8 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.nv.hitobject-allops.rgen",
         "spv.nv.hitobject-allops.rchit",
         "spv.nv.hitobject-allops.rmiss",
+        "spv.nv.hitobject-time.rgen",
+        "spv.nv.hitobject-interaction-errors.rgen",
 
         // SPV_EXT_shader_execution_reorder
 
@@ -831,8 +991,11 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.ext.hitobject-allops.rgen",
         "spv.ext.hitobject-allops.rchit",
         "spv.ext.hitobject-allops.rmiss",
+        "spv.ext.hitobject-time.rgen",
+        "spv.ext.hitobject-positions.rchit",
+        "spv.ext.hitobject-interaction-errors.rgen",
 
-        // SPV_NV_displacment_micromap
+        // SPV_NV_displacement_micromap
 
         "spv.nv.dmm-allops.rgen",
         "spv.nv.dmm-allops.rchit",
@@ -861,17 +1024,94 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.descriptorHeap.AtomicImage.comp",
         "spv.descriptorHeap.AtomicImage.error.comp",
         "spv.descriptorHeap.Buffer.comp",
+        "spv.descriptorHeap.BufferStruct.comp",
+        "spv.descriptorHeap.BufferQualifiers.frag",
+        "spv.descriptorHeap.CombinedSampler.error.frag",
+        "spv.descriptorHeap.ImageQualifiers.frag",
+        "spv.descriptorHeap.SpecArray.comp",
         "spv.descriptorHeap.Stride.comp",
         "spv.descriptorHeap.DebugPrintf.comp",
         "spv.descriptorHeap.HeapNotArray.error.comp",
         "spv.descriptorHeap.HeapStrideNotHeap.error.comp",
         "spv.descriptorHeap.HeapStrideNotPow2.error.comp",
         "spv.descriptorHeap.PushConstant.comp",
+        "spv.descriptorHeap.SwizzleStore.comp",
         "spv.tensorARM.descriptorHeap.comp",
         "spv.descriptorHeap.valid.frag",
-        
+        "spv.descriptorHeap.heaps.frag",
+        "spv.descriptorHeap.nonuniform.frag",
+        "spv.descriptorHeap.es.frag",
+        "spv.descriptorHeap.UnsizedES.error.frag",
+
+        // SPV_EXT_structured_descriptor_heap
+        "spv.structuredDescriptorHeap.AccelerationStructure.comp",
+        "spv.structuredDescriptorHeap.Buffer.comp",
+        "spv.structuredDescriptorHeap.Uniform.comp",
+        "spv.structuredDescriptorHeap.ConstantFolding.comp",
+        "spv.structuredDescriptorHeap.ConstantFoldingSpec.comp",
+        "spv.structuredDescriptorHeap.DescHeapAccessChainInfo.frag",
+        "spv.structuredDescriptorHeap.DescriptorSize.comp",
+        "spv.structuredDescriptorHeap.LayoutPacking.comp",
+        "spv.structuredDescriptorHeap.LayoutQualifiers.comp",
+        "spv.structuredDescriptorHeap.MemberOffset.comp",
+        "spv.structuredDescriptorHeap.MemberOffset.error.comp",
+        "spv.structuredDescriptorHeap.ReadOnly.comp",
+        "spv.structuredDescriptorHeap.ReadOnly.error.comp",
+        "spv.structuredDescriptorHeap.RuntimeArrayResource.vert",
+        "spv.structuredDescriptorHeap.RuntimeArrayResource.error.vert",
+        "spv.structuredDescriptorHeap.RuntimeArraySampler.frag",
+        "spv.structuredDescriptorHeap.RuntimeArraySampler.error.frag",
+        "spv.structuredDescriptorHeap.SamplerOffset.error.comp",
+        "spv.structuredDescriptorHeap.es.frag",
+        "spv.structuredDescriptorHeap.UnsizedES.error.frag",
+        "spv.structuredDescriptorHeap.Offset.comp",
+        "spv.structuredDescriptorHeap.OffsetConstant.comp",
+        "spv.structuredDescriptorHeap.OffsetSpecConstant.comp",
+
+        // Reads non-descriptor data from the heap, which SPV_EXT_descriptor_heap
+        // does not allow (VUID-StandaloneSpirv-ResourceHeapEXT-13744), so these
+        // fail validation until the KHR version is supported
+        "spv.structuredDescriptorHeap.khr.Uniform.comp",
+        "spv.structuredDescriptorHeap.khr.BufferReference.comp",
+        "spv.structuredDescriptorHeap.khr.DescriptorSize.comp",
+        "spv.structuredDescriptorHeap.khr.LayoutQualifiers.comp",
+        "spv.structuredDescriptorHeap.khr.ReadOnly.comp",
+        "spv.structuredDescriptorHeap.khr.es.frag",
+        "spv.structuredDescriptorHeap.khr.MatrixLayout.comp",
+        "spv.structuredDescriptorHeap.khr.OffsetSpecConstant.comp",
+
         // SPV_KHR_abort
         "spv.shader.abort.comp",
+        "spv.shader.abort.matrix_param.comp",
+        "spv.shader.abort.args.none.comp",
+        "spv.shader.abort.args.int.comp",
+        "spv.shader.abort.args.uint.comp",
+        "spv.shader.abort.args.float.comp",
+        "spv.shader.abort.args.int2.comp",
+        "spv.shader.abort.args.mixed3.comp",
+        "spv.shader.abort.args.mixed8.comp",
+        "spv.shader.abort.args.excess.comp",
+        "spv.shader.abort.args.constants.comp",
+        "spv.shader.abort.args.macro.comp",
+        "spv.shader.abort.args.vec2.comp",
+        "spv.shader.abort.args.vec3.comp",
+        "spv.shader.abort.args.vec4.comp",
+        "spv.shader.abort.args.ivec.comp",
+        "spv.shader.abort.args.uvec.comp",
+        "spv.shader.abort.args.vec_mixed.comp",
+        "spv.shader.abort.args.bool.comp",
+        "spv.shader.abort.args.scalar_layout.comp",
+        "spv.shader.abort.type.int8.comp",
+        "spv.shader.abort.type.int16.comp",
+        "spv.shader.abort.type.int64.comp",
+        "spv.shader.abort.type.float16.comp",
+        "spv.shader.abort.type.float64.comp",
+        "spv.shader.abort.type.matrix.comp",
+        "spv.shader.abort.type.array.comp",
+        "spv.shader.abort.type.struct.comp",
+        "spv.shader.abort.type.buffer_reference.comp",
+        "spv.shader.abort.format_Error.comp",
+        "spv.shader.abort.args.type_Error.comp",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -884,23 +1124,44 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.1.6.helperInvocation.frag",
         "spv.1.6.helperInvocation.memmodel.frag",
         "spv.1.6.specConstant.comp",
+        "spv.intrinsicsSpirvExecutionModeId.comp",
         "spv.1.6.samplerBuffer.frag",
         "spv.1.6.separate.frag",
         "spv.1.6.quad.frag",
         "spv.64bit_indexing.comp",
         "spv.64bit_indexing_error.comp",
+        "spv.coopmatmaint1.comp",
+        "spv.coopmatmaint1_error.comp",
         "spv.coopmat2_constructor.comp",
         "spv.coopmat2_error.comp",
+        "spv.coopmat2_perelement_error.comp",
         "spv.coopmat2_tensor.comp",
+        "spv.coopmat2_tensor_error.comp",
+        "spv.coopmat2_decode_vector.comp",
+        "spv.coopmat2_decode_vector_b.comp",
+        "spv.coopmat2_decode_vector_error.comp",
         "spv.1.6.nontemporalimage.frag",
         "spv.noexplicitlayout.comp",
         "spv.floate4m3.comp",
         "spv.floate4m3.const.comp",
         "spv.floate4m3_error.comp",
+        "spv.floate4m3.saturatedConvert.error.comp",
         "spv.floate5m2.comp",
         "spv.floate5m2.const.comp",
         "spv.floate5m2_error.comp",
         "spv.promote_uint32_indices.comp",
+        "spv.floate2m1.comp",
+        "spv.floate2m1.const.comp",
+        "spv.floate3m2.comp",
+        "spv.floate3m2.const.comp",
+        "spv.floate2m3.comp",
+        "spv.floate2m3.const.comp",
+        "spv.floatue8m0.comp",
+        "spv.floatue8m0.const.comp",
+        "spv.floatmxint8.comp",
+        "spv.floatmxint8.const.comp",
+        "spv.floatocperrors.comp",
+        "spv.floatocperrors.vert",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -910,18 +1171,18 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Hlsl, HlslIoMap,
     ::testing::ValuesIn(std::vector<IoMapData>{
-        { "spv.register.autoassign.frag", "main_ep", 5, 10, 0, 20, 30, true, false },
-        { "spv.register.noautoassign.frag", "main_ep", 5, 10, 0, 15, 30, false, false },
-        { "spv.register.autoassign-2.frag", "main", 5, 10, 0, 15, 30, true, true },
-        { "spv.register.subpass.frag", "main", 0, 20, 0, 0, 0, true, true },
-        { "spv.buffer.autoassign.frag", "main", 5, 10, 0, 15, 30, true, true },
-        { "spv.ssbo.autoassign.frag", "main", 5, 10, 0, 15, 30, true, true },
-        { "spv.ssboAlias.frag", "main", 0, 0, 0, 0, 83, true, false },
-        { "spv.rw.autoassign.frag", "main", 5, 10, 20, 15, 30, true, true },
+        { "spv.register.autoassign.frag", "main_ep", 5, 10, 0, 20, 30, true, false, false },
+        { "spv.register.noautoassign.frag", "main_ep", 5, 10, 0, 15, 30, false, false, false },
+        { "spv.register.autoassign-2.frag", "main", 5, 10, 0, 15, 30, true, true, false },
+        { "spv.register.subpass.frag", "main", 0, 20, 0, 0, 0, true, true, false },
+        { "spv.buffer.autoassign.frag", "main", 5, 10, 0, 15, 30, true, true, false },
+        { "spv.ssbo.autoassign.frag", "main", 5, 10, 0, 15, 30, true, true, false },
+        { "spv.ssboAlias.frag", "main", 0, 0, 0, 0, 83, true, false, false },
+        { "spv.rw.autoassign.frag", "main", 5, 10, 20, 15, 30, true, true, false },
         { "spv.register.autoassign.rangetest.frag", "main",
                 glslang::TQualifier::layoutBindingEnd-2,
                 glslang::TQualifier::layoutBindingEnd+5,
-                0, 20, 30, true, false },
+                0, 20, 30, true, false, false },
     }),
     FileNameAsCustomTestSuffixIoMap
 );
@@ -930,8 +1191,10 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Hlsl, GlslIoMap,
     ::testing::ValuesIn(std::vector<IoMapData>{
-        { "spv.glsl.register.autoassign.frag", "main", 5, 10, 0, 20, 30, true, false },
-        { "spv.glsl.register.noautoassign.frag", "main", 5, 10, 0, 15, 30, false, false },
+        { "spv.glsl.register.autoassign.frag", "main", 5, 10, 0, 20, 30, true, false, false },
+        { "spv.glsl.register.noautoassign.frag", "main", 5, 10, 0, 15, 30, false, false, false },
+        { "spv.glsl.register.autoassign.relaxSetBindingLimits.frag", "main",
+                70000, 70001, 0, 20, 30, true, false, true },
     }),
     FileNameAsCustomTestSuffixIoMap
 );
@@ -940,6 +1203,14 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileOpenGLToSpirvTest,
     ::testing::ValuesIn(std::vector<std::string>({
+        "glspv.400.frag",
+        "glspv.floatFetch.frag",
+        "glspv.image.frag",
+        "glspv.memoryQualifier.frag",
+        "glspv.newTexture.frag",
+        "glspv.sparseTexture.frag",
+        "glspv.sparseTextureClamp.frag",
+        "spv.330.location.opengl.frag",
         "spv.460.frag",
         "spv.460.vert",
         "spv.460.comp",
@@ -953,6 +1224,9 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.uniformInitializer.frag",
         "spv.uniformInitializerSpecConstant.frag",
         "spv.uniformInitializerStruct.frag",
+        "spv.viewportArray2.perVertex.tesc",
+        "spv.viewportArray2.perVertex.noext.tesc",
+        "spv.viewportArray2.perVertex.notRequested.tesc",
         "spv.xfbOffsetOnBlockMembersAssignment.vert",
         "spv.xfbOffsetOnStructMembersAssignment.vert",
         "spv.xfbOverlapOffsetCheckWithBlockAndMember.vert",
@@ -974,6 +1248,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.khrComputeShaderDerivativesNoLayout.comp",
         "spv.khrComputeShaderDerivativesBoth.comp",
         "spv.khrComputeShaderDerivativesBadSize.comp",
+        "spv.viewportArray2.perVertex.vulkan.tesc",
     })),
     FileNameAsCustomTestSuffix
 );
@@ -1035,6 +1310,10 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.tpipBlockMatchGatherSSD.frag",
         "spv.tpipBlockMatchWindowSAD.frag",
         "spv.tpipBlockMatchWindowSSD.frag",
+        "spv.qcom.textureGather.vert",
+        "spv.qcom.textureGather.frag",
+        "spv.qcom.es.textureGather.vert",
+        "spv.qcom.es.textureGather.frag",
 })),
 FileNameAsCustomTestSuffix
 );
@@ -1045,6 +1324,7 @@ INSTANTIATE_TEST_SUITE_P(
         "spv.16bitxfb.vert",
         "spv.float16.frag",
         "spv.float16Fetch.frag",
+        "spv.gcnShaderBallotAMD.comp",
         "spv.imageLoadStoreLod.frag",
         "spv.int16.frag",
         "spv.int16.amd.frag",
@@ -1087,9 +1367,11 @@ INSTANTIATE_TEST_SUITE_P(
     "spv.fragmentShaderBarycentric2.frag",
     "spv.computeShaderDerivatives.comp",
     "spv.computeShaderDerivatives2.comp",
+    "spv.computeShaderDerivativesNoLayout.comp",
     "spv.computeShaderDerivativesSpec.comp",
     "spv.computeShaderDerivativesSpec2.comp",
     "spv.shaderImageFootprint.frag",
+    "spv.shaderImageFootprintIntSamplers.frag",
     "spv.meshShaderBuiltins.mesh",
     "spv.meshShaderUserDefined.mesh",
     "spv.meshShaderPerViewBuiltins.mesh",
@@ -1112,6 +1394,7 @@ INSTANTIATE_TEST_SUITE_P(
     Glsl, CompileVulkanToSpirv14TestNV,
     ::testing::ValuesIn(std::vector<std::string>({
     "spv.RayGenShaderMotion.rgen",
+    "spv.RayGenShaderMotion_Errors.rgen",
     "spv.IntersectShaderMotion.rint",
     "spv.AnyHitShaderMotion.rahit",
     "spv.ClosestHitShaderMotion.rchit",
@@ -1166,13 +1449,33 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     Glsl, GlslNonSemanticShaderDebugInfoVulkanLatestTest,
     ::testing::ValuesIn(std::vector<std::string>({
+        "spv.debuginfo.descriptor_heap.glsl.comp",
+        "spv.debuginfo.descriptor_heap.unused_16bit.glsl.comp",
+        "spv.debuginfo.descriptor_heap.unused_8bit.glsl.comp",
+        "spv.debuginfo.descriptor_heap.unused_bool.glsl.comp",
+        "spv.debuginfo.descriptor_heap.unused_tensor.glsl.comp",
+        "spv.debuginfo.descriptor_heap.source_types.glsl.comp",
+        "spv.debuginfo.descriptor_heap.bool.glsl.comp",
+        "spv.debuginfo.structured_descriptor_heap.glsl.comp",
+        "spv.debuginfo.structured_descriptor_heap_khr.glsl.comp",
         "spv.debuginfo.rt_types.glsl.rgen",
         "spv.debuginfo.rt_nv_builtins.glsl.rahit",
         "spv.debuginfo.rt_ext_builtins.glsl.rahit",
+        "spv.debuginfo.descriptorHeap.glsl.frag",
+    })),
+    FileNameAsCustomTestSuffix
+);
+
+INSTANTIATE_TEST_SUITE_P(
+    Glsl, GlslSplitBarrierEXTTest,
+    ::testing::ValuesIn(std::vector<std::string>({
+        "spv.split.barrier.vert",
+        "spv.split.barrier.comp"
     })),
     FileNameAsCustomTestSuffix
 );
 // clang-format on
+
 
 }  // anonymous namespace
 }  // namespace glslangtest

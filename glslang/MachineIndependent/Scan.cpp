@@ -41,6 +41,7 @@
 // GLSL scanning, leveraging the scanning done by the preprocessor.
 //
 
+#include <climits>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,6 +49,7 @@
 #include "../Include/Types.h"
 #include "SymbolTable.h"
 #include "ParseHelper.h"
+#include "Versions.h"
 #include "attribute.h"
 #include "glslang_tab.cpp.h"
 #include "ScanContext.h"
@@ -236,10 +238,18 @@ bool TInputScanner::scanVersion(int& version, EProfile& profile, bool& notFirstT
         } while (c == ' ' || c == '\t');
 
         // version number
+        //
+        // A number too big for an int is not a version, but overflowing the int
+        // while reading it is undefined, so accumulate wider and saturate.
+        // DeduceVersionProfile() rejects the saturated value like any other
+        // unsupported version.
+        long long versionNumber = 0;
         while (c >= '0' && c <= '9') {
-            version = 10 * version + (c - '0');
+            if (versionNumber <= INT_MAX)
+                versionNumber = 10 * versionNumber + (c - '0');
             c = get();
         }
+        version = versionNumber > INT_MAX ? INT_MAX : (int)versionNumber;
         if (version == 0) {
             versionNotFirst = true;
             continue;
@@ -552,6 +562,31 @@ const std::unordered_map<const char*, int, str_hash, str_eq> KeywordMap {
     {"fe4m3vec3",FE4M3VEC3},
     {"fe4m3vec4",FE4M3VEC4},
 
+    {"floate2m1_t",FLOATE2M1_T},
+    {"fe2m1vec2",FE2M1VEC2},
+    {"fe2m1vec3",FE2M1VEC3},
+    {"fe2m1vec4",FE2M1VEC4},
+
+    {"floate3m2_t",FLOATE3M2_T},
+    {"fe3m2vec2",FE3M2VEC2},
+    {"fe3m2vec3",FE3M2VEC3},
+    {"fe3m2vec4",FE3M2VEC4},
+
+    {"floate2m3_t",FLOATE2M3_T},
+    {"fe2m3vec2",FE2M3VEC2},
+    {"fe2m3vec3",FE2M3VEC3},
+    {"fe2m3vec4",FE2M3VEC4},
+
+    {"floatue8m0_t",FLOATUE8M0_T},
+    {"fue8m0vec2",FUE8M0VEC2},
+    {"fue8m0vec3",FUE8M0VEC3},
+    {"fue8m0vec4",FUE8M0VEC4},
+
+    {"floatmxint8_t",FLOATMXINT8_T},
+    {"fmxint8vec2",FMXINT8VEC2},
+    {"fmxint8vec3",FMXINT8VEC3},
+    {"fmxint8vec4",FMXINT8VEC4},
+
     {"float32_t",FLOAT32_T},
     {"f32vec2",F32VEC2},
     {"f32vec3",F32VEC3},
@@ -782,6 +817,8 @@ const std::unordered_map<const char*, int, str_hash, str_eq> KeywordMap {
     {"vector",VECTOR},
     {"resourceheap",RESOURCEHEAP},
     {"samplerheap",SAMPLERHEAP},
+    {"inline", INLINE},
+    {"noinline", NOINLINE},
 };
 const std::unordered_set<const char*, str_hash, str_eq> ReservedSet {
     "common",
@@ -795,8 +832,6 @@ const std::unordered_set<const char*, str_hash, str_eq> ReservedSet {
     "template",
     "this",
     "goto",
-    "inline",
-    "noinline",
     "public",
     "static",
     "extern",
@@ -921,6 +956,11 @@ int TScanContext::tokenize(TPpContext* pp, TParserToken& token)
         case PpAtomConstUint64:        parserToken->sType.lex.i64  = ppToken.i64val;     return UINT64CONSTANT;
         case PpAtomConstDouble:        parserToken->sType.lex.d    = ppToken.dval;       return DOUBLECONSTANT;
         case PpAtomConstFloat16:       parserToken->sType.lex.d    = ppToken.dval;       return FLOAT16CONSTANT;
+        case PpAtomConstFloatE2M1:     parserToken->sType.lex.d    = ppToken.dval;       return FLOATE2M1CONSTANT;
+        case PpAtomConstFloatE3M2:     parserToken->sType.lex.d    = ppToken.dval;       return FLOATE3M2CONSTANT;
+        case PpAtomConstFloatE2M3:     parserToken->sType.lex.d    = ppToken.dval;       return FLOATE2M3CONSTANT;
+        case PpAtomConstFloatUE8M0:    parserToken->sType.lex.d    = ppToken.dval;       return FLOATUE8M0CONSTANT;
+        case PpAtomConstFloatMXINT8:   parserToken->sType.lex.d    = ppToken.dval;       return FLOATMXINT8CONSTANT;
         case PpAtomIdentifier:
         {
             int token = tokenizeIdentifier();
@@ -1159,7 +1199,7 @@ int TScanContext::tokenizeIdentifier()
 
         return es30ReservedFromGLSL(400);
 
-    case SAMPLE: 
+    case SAMPLE:
     {
         const int numLayoutExts = 3;
         const char* layoutExts[numLayoutExts] = {E_GL_OES_shader_multisample_interpolation, E_GL_ARB_gpu_shader5,
@@ -1220,24 +1260,30 @@ int TScanContext::tokenizeIdentifier()
     case DMAT4X4:
         return dMat();
 
+    case IMAGE2DRECT:
+    case IIMAGE2DRECT:
+    case UIMAGE2DRECT:
+        if (parseContext.spvVersion.vulkan > 0)
+            reservedWord();
+        [[fallthrough]];
     case IMAGE1D:
     case IIMAGE1D:
     case UIMAGE1D:
     case IMAGE1DARRAY:
     case IIMAGE1DARRAY:
     case UIMAGE1DARRAY:
-    case IMAGE2DRECT:
-    case IIMAGE2DRECT:
-    case UIMAGE2DRECT:
         afterType = true;
         return firstGenerationImage(false);
 
+    case I64IMAGE2DRECT:
+    case U64IMAGE2DRECT:
+        if (parseContext.spvVersion.vulkan > 0)
+            return reservedWord();
+        [[fallthrough]];
     case I64IMAGE1D:
     case U64IMAGE1D:
     case I64IMAGE1DARRAY:
     case U64IMAGE1DARRAY:
-    case I64IMAGE2DRECT:
-    case U64IMAGE2DRECT:
         afterType = true;
         if (parseContext.symbolTable.atBuiltInLevel() ||
             parseContext.extensionTurnedOn(E_GL_EXT_shader_image_int64)) {
@@ -1253,10 +1299,10 @@ int TScanContext::tokenizeIdentifier()
             parseContext.extensionsTurnedOn(Num_AEP_texture_buffer, AEP_texture_buffer))
             return keyword;
         return firstGenerationImage(false);
-        
+
     case I64IMAGEBUFFER:
     case U64IMAGEBUFFER:
-        afterType = true;        
+        afterType = true;
         if (parseContext.symbolTable.atBuiltInLevel() ||
             parseContext.extensionTurnedOn(E_GL_EXT_shader_image_int64)) {
             if ((parseContext.isEsProfile() && parseContext.version >= 320) ||
@@ -1294,7 +1340,7 @@ int TScanContext::tokenizeIdentifier()
             parseContext.extensionTurnedOn(E_GL_EXT_shader_image_int64))
             return firstGenerationImage(true);
         return identifierOrType();
-        
+
     case IMAGECUBEARRAY:
     case IIMAGECUBEARRAY:
     case UIMAGECUBEARRAY:
@@ -1303,7 +1349,7 @@ int TScanContext::tokenizeIdentifier()
             parseContext.extensionsTurnedOn(Num_AEP_texture_cube_map_array, AEP_texture_cube_map_array))
             return keyword;
         return secondGenerationImage();
-        
+
     case I64IMAGECUBEARRAY:
     case U64IMAGECUBEARRAY:
         afterType = true;
@@ -1324,7 +1370,7 @@ int TScanContext::tokenizeIdentifier()
     case UIMAGE2DMSARRAY:
         afterType = true;
         return secondGenerationImage();
-        
+
     case I64IMAGE2DMS:
     case U64IMAGE2DMS:
     case I64IMAGE2DMSARRAY:
@@ -1456,7 +1502,7 @@ int TScanContext::tokenizeIdentifier()
     case F64VEC4:
         if (parseContext.symbolTable.atBuiltInLevel() ||
             parseContext.extensionTurnedOn(E_GL_EXT_shader_explicit_arithmetic_types) ||
-            (parseContext.extensionTurnedOn(E_GL_NV_gpu_shader5) && 
+            (parseContext.extensionTurnedOn(E_GL_NV_gpu_shader5) &&
              parseContext.extensionTurnedOn(E_GL_ARB_gpu_shader_fp64)) ||
              parseContext.extensionTurnedOn(E_GL_EXT_shader_explicit_arithmetic_types_float64)) {
             afterType = true;
@@ -1550,6 +1596,66 @@ int TScanContext::tokenizeIdentifier()
     case FE4M3VEC4:
         if (parseContext.symbolTable.atBuiltInLevel() ||
             parseContext.extensionTurnedOn(E_GL_EXT_float_e4m3)) {
+            afterType = true;
+            return keyword;
+        }
+
+        return identifierOrType();
+
+    case FLOATE2M1_T:
+    case FE2M1VEC2:
+    case FE2M1VEC3:
+    case FE2M1VEC4:
+        if (parseContext.symbolTable.atBuiltInLevel() ||
+            parseContext.extensionTurnedOn(E_GL_EXT_float_e2m1)) {
+            afterType = true;
+            return keyword;
+        }
+
+        return identifierOrType();
+
+    case FLOATE3M2_T:
+    case FE3M2VEC2:
+    case FE3M2VEC3:
+    case FE3M2VEC4:
+        if (parseContext.symbolTable.atBuiltInLevel() ||
+            parseContext.extensionTurnedOn(E_GL_EXT_float_e3m2)) {
+            afterType = true;
+            return keyword;
+        }
+
+        return identifierOrType();
+
+    case FLOATE2M3_T:
+    case FE2M3VEC2:
+    case FE2M3VEC3:
+    case FE2M3VEC4:
+        if (parseContext.symbolTable.atBuiltInLevel() ||
+            parseContext.extensionTurnedOn(E_GL_EXT_float_e2m3)) {
+            afterType = true;
+            return keyword;
+        }
+
+        return identifierOrType();
+
+    case FLOATUE8M0_T:
+    case FUE8M0VEC2:
+    case FUE8M0VEC3:
+    case FUE8M0VEC4:
+        if (parseContext.symbolTable.atBuiltInLevel() ||
+            parseContext.extensionTurnedOn(E_GL_EXT_float_ue8m0)) {
+            afterType = true;
+            return keyword;
+        }
+
+        return identifierOrType();
+
+    case FLOATMXINT8_T:
+    case FMXINT8VEC2:
+    case FMXINT8VEC3:
+    case FMXINT8VEC4:
+        if (parseContext.symbolTable.atBuiltInLevel() ||
+            parseContext.extensionTurnedOn(E_GL_EXT_float_mxint8)) {
             afterType = true;
             return keyword;
         }
@@ -1653,6 +1759,8 @@ int TScanContext::tokenizeIdentifier()
     case ISAMPLER2DRECT:
     case USAMPLER2DRECT:
         afterType = true;
+        if (parseContext.spvVersion.vulkan > 0)
+            reservedWord();
         return es30ReservedFromGLSL(140);
 
     case SAMPLERBUFFER:
@@ -1703,7 +1811,7 @@ int TScanContext::tokenizeIdentifier()
     case SAMPLER2DRECT:
     case SAMPLER2DRECTSHADOW:
         afterType = true;
-        if (parseContext.isEsProfile())
+        if (parseContext.isEsProfile() || parseContext.spvVersion.vulkan > 0)
             reservedWord();
         else if (parseContext.version < 140 && ! parseContext.symbolTable.atBuiltInLevel() && ! parseContext.extensionTurnedOn(E_GL_ARB_texture_rectangle)) {
             if (parseContext.relaxedErrors())
@@ -1739,13 +1847,16 @@ int TScanContext::tokenizeIdentifier()
             return keyword;
         return identifierOrType();
 
+    case ITEXTURE2DRECT:
+    case UTEXTURE2DRECT:
+    case TEXTURE2DRECT:
+        return identifierOrType();
+
     case ITEXTURE1DARRAY:
     case UTEXTURE1D:
     case ITEXTURE1D:
     case UTEXTURE1DARRAY:
     case TEXTUREBUFFER:
-    case ITEXTURE2DRECT:
-    case UTEXTURE2DRECT:
     case ITEXTUREBUFFER:
     case UTEXTUREBUFFER:
     case TEXTURE2DMS:
@@ -1755,7 +1866,6 @@ int TScanContext::tokenizeIdentifier()
     case ITEXTURE2DMSARRAY:
     case UTEXTURE2DMSARRAY:
     case TEXTURE1D:
-    case TEXTURE2DRECT:
     case TEXTURE1DARRAY:
         if (parseContext.spvVersion.vulkan > 0)
             return keyword;
@@ -1776,10 +1886,16 @@ int TScanContext::tokenizeIdentifier()
         else
             return identifierOrType();
 
+    case F16SAMPLER2DRECT:
+    case F16SAMPLER2DRECTSHADOW:
+    case F16IMAGE2DRECT:
+    case F16TEXTURE2DRECT:
+        if (parseContext.spvVersion.vulkan > 0)
+            return identifierOrType();
+        [[fallthrough]];
     case F16SAMPLER1D:
     case F16SAMPLER2D:
     case F16SAMPLER3D:
-    case F16SAMPLER2DRECT:
     case F16SAMPLERCUBE:
     case F16SAMPLER1DARRAY:
     case F16SAMPLER2DARRAY:
@@ -1791,14 +1907,12 @@ int TScanContext::tokenizeIdentifier()
     case F16SAMPLER2DSHADOW:
     case F16SAMPLER1DARRAYSHADOW:
     case F16SAMPLER2DARRAYSHADOW:
-    case F16SAMPLER2DRECTSHADOW:
     case F16SAMPLERCUBESHADOW:
     case F16SAMPLERCUBEARRAYSHADOW:
 
     case F16IMAGE1D:
     case F16IMAGE2D:
     case F16IMAGE3D:
-    case F16IMAGE2DRECT:
     case F16IMAGECUBE:
     case F16IMAGE1DARRAY:
     case F16IMAGE2DARRAY:
@@ -1810,7 +1924,6 @@ int TScanContext::tokenizeIdentifier()
     case F16TEXTURE1D:
     case F16TEXTURE2D:
     case F16TEXTURE3D:
-    case F16TEXTURE2DRECT:
     case F16TEXTURECUBE:
     case F16TEXTURE1DARRAY:
     case F16TEXTURE2DARRAY:
@@ -1849,7 +1962,7 @@ int TScanContext::tokenizeIdentifier()
         if ((parseContext.isEsProfile() &&
              (parseContext.version >= 320 || parseContext.extensionsTurnedOn(Num_AEP_gpu_shader5, AEP_gpu_shader5))) ||
             (!parseContext.isEsProfile() &&
-             (parseContext.version >= 400 
+             (parseContext.version >= 400
              || parseContext.extensionsTurnedOn(Num_AEP_core_gpu_shader5, AEP_core_gpu_shader5))))
             return keyword;
         if (parseContext.isEsProfile() && parseContext.version == 310) {
@@ -1987,6 +2100,12 @@ int TScanContext::tokenizeIdentifier()
             return keyword;
         return identifierOrType();
 
+    case INLINE:
+    case NOINLINE:
+        if (!parseContext.extensionTurnedOn(E_GL_EXT_function_control_attributes))
+            return reservedWord();
+        return keyword;
+
     default:
         parseContext.infoSink.info.message(EPrefixInternalError, "Unknown glslang keyword", loc);
         return 0;
@@ -2020,7 +2139,7 @@ int TScanContext::identifierOrType()
                 if (inDeclaratorList) {
                     return IDENTIFIER;
                 }
-                
+
                 afterType = true;
                 return TYPE_NAME;
             }
@@ -2036,7 +2155,7 @@ int TScanContext::identifierOrType()
 int TScanContext::reservedWord()
 {
     if (! parseContext.symbolTable.atBuiltInLevel())
-        parseContext.error(loc, "Reserved word.", tokenText, "", "");
+        parseContext.error(loc, "Reserved word.", tokenText, "");
 
     return 0;
 }

@@ -8,6 +8,238 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 * Deprecate the HLSL front-end. It will be removed at the next major version.
   See issue #4210 for details.
 
+## 16.7.0 2026-12-01
+
+### New Extensions
+
+* Implement `GL_EXT_clip_cull_distance` and `GL_ARB_cull_distance`
+* Implement `GL_AMDX_multi_level_acceleration_structure`
+
+### New Features
+
+* Add the `emitSourceFileName` SPIR-V option, the `-gN` standalone flag, and the `emit_source_file_name` C interface field. These emit the source file name without the source text.
+* Allow `location` on inputs and outputs at any GLSL version for SPIR-V output
+* Allow multiple declarations of the same SPIR-V execution mode with different arguments
+
+### Built-in Functions and Variables
+
+* Fix the `f16vec3` overload of `halfBitsToInt16`. The name had a typo, so the overload did not exist.
+* Add `ballotAMD` from `GL_AMD_gcn_shader`
+* Add integer sampler overloads of the texture footprint functions in `GL_NV_shader_texture_footprint`
+* Add `gl_out[].gl_ViewportIndex` and `gl_Layer` for `GL_NV_viewport_array2` in tessellation control shaders
+
+### Descriptor Heap
+
+* Allow unsized descriptor heap arrays and unsized last members of heap blocks in ESSL 3.10 and later
+* Prevent invalid stores with `GL_EXT_structured_descriptor_heap`
+* Fix the read of empty member debug information in the image wrapper struct of a heap
+* Fix source names, duplicate types, and non-semantic debug information for descriptor heaps
+* Fix the use of `Int8` instead of `OffsetIdEXT` in `GL_EXT_structured_descriptor_heap`
+* Fix `GL_EXT_structured_descriptor_heap` with `scalar`, which produced invalid output with no warning or error
+* Allow unsized arrays only as the last member of a resource heap or sampler heap
+* Fix invalid `OpBufferPointerEXT` before sampler and texture in a structured heap
+* Fold constant arithmetic in descriptor heap layouts, so constant inputs no longer produce `OpSpecConstantOp`
+* Fix swizzled stores through a descriptor heap access chain
+
+### Bindless Textures
+
+* Fix the crash on conversion of a sampler to `uvec2`
+* Make the rule for sampler and image `out` parameters depend on the `GL_ARB_bindless_texture` extension, not on parse order
+* Allow assignment of samplers and images under `GL_ARB_bindless_texture`
+
+### Stricter Checks
+
+* Validate the argument count of `saturatedConvertEXT`
+* Reject non-constant parameters for `spirv_type`
+* Reject `constant_id` on an expression of other specialization constants, because SPIR-V does not allow `SpecId` on `OpSpecConstantOp`
+* Add a warning for multiple `local_size` declarations
+* Validate the arguments of `createTensorLayoutNV` and `createTensorViewNV`
+* Reject `taskPayloadSharedEXT` on a declaration that declares no variable
+* Reject reads of mesh shader outputs under `GL_EXT_mesh_shader`. `GL_NV_mesh_shader` is not affected.
+* Reject a mismatched requirement list in `makeSpirvRequirement`
+* Require a constant `matrixLayout` argument in `coopMatLoad` and `coopMatStore`
+* Reject a struct type parameter in `typeParametersCheck`
+* Require `GL_NV_ray_tracing_motion_blur` for the hit object motion functions and `GL_EXT_ray_tracing_position_fetch` for `hitObjectGetIntersectionTriangleVertexPositionsEXT`. The `--relaxed-errors` option changes these errors to warnings.
+* Remove the rectangle sampler and image types and functions for Vulkan. They remain available in validation mode and for OpenGL SPIR-V.
+
+### HLSL
+
+* Fix the null dereference on a non-constant `numthreads` argument
+* Fix the null dereference after post-increment or post-decrement of a non-lvalue
+* Fix the parser crash on a malformed array specifier
+* Fix the null dereference on an unnamed entry point parameter
+* Reject a non-struct template type in `TextureBuffer`
+* Reject a mismatched `Append()` argument in `finalizeAppendMethods`
+* Fix `indexStructBufferContent` on arrays of structured buffers
+* Fix the overflow of `preTokenStack` in `HlslTokenStream::recedeToken`
+* Fix the access to an empty debug scope stack for a missing entry point
+* Reject out-of-range sizes for vector and matrix templates
+* Reject nested function definitions
+* Reject multiple semantics on one declaration
+* Reject `case` and `default` labels outside a `switch`
+
+### Bug Fixes
+
+* Pass the `Volatile` memory operand to ray tracing loads
+* Fix the loss of the `Nontemporal` memory operand on loads through a swizzle
+* Fix the missing stride error and the wrong `XfbStride` for arrays of 32-bit types in transform feedback buffers
+* Mangle `buffer_reference` types by block name, so overload resolution can tell them apart
+* Fix the format specifier for the 64-bit index in error messages. This corrects the output on 32-bit ARM and PowerPC.
+* Emit specialization constant `&&` and `||` as `OpSpecConstantOp`
+* Fix error messages for identifiers and extension names that contain a `%` character
+* Emit `OpSConvert` instead of `OpUConvert` for specialization constants before SPIR-V 1.4
+* Fix member extension lists after the redeclaration of an instance-named built-in block
+* Record an extension that is used under `#extension all : warn`. This fixes an out-of-bounds index in the SPIR-V back end.
+* Guard against a non-symbol l-value base in `lValueErrorCheck` and `rValueErrorCheck`
+* Fix absolute include paths in `DirStackFileIncluder`
+* Fix the signed overflow in `scanVersion` for a large `#version` number
+* Require the Vulkan memory model for `coherent` or `volatile` buffer reference blocks, and for `shadercallcoherent` buffer references
+* Fix dropped memory semantics on stores for `++` and `--`, for built-ins that write `out` arguments, and for swizzle assignment
+* Pass the literal value of a `spirv_literal` operand in `spirv_instruction` with an instruction set
+* Fix the `Uniform` storage class for `buffer_type` uniform descriptors
+* Add a bounds check for the string operand in the SPIR-V disassembler
+* Fix the null dereference on a specialization constant expression in `spirv_execution_mode_id`
+* Initialize `coopvecNV` and `longVector` in the `TType` constructor for `buffer_reference` blocks
+* Fix the null dereference on the result type of cooperative vector and long vector built-in calls
+* Declare the `RayTracingMotionBlurNV` and `RayTracingPositionFetchKHR` capabilities for hit object instructions
+* Fix the out-of-bounds read in constant folding of mixed long vector and vector operands
+* Fix the null dereference on a non-symbol operand in `coopMatMulAdd` diagnostics
+* Reject truncated instructions in the SPIR-V disassembler
+* Fix the null dereference in `makeEditable` after a user variable takes the name of a built-in block member
+* Fix invalid SPIR-V for specialization constant initializers with debug information enabled
+* Saturate an out-of-range float-to-integer conversion in `promoteConstantUnion`
+* Fix 8-bit and 16-bit cross-type constructors with only the storage extensions enabled
+* Fix `TType::deepCopy` for SPIR-V type parameters
+* Keep the preprocessor `elsetracker` non-negative on an unmatched `#endif`. This fixes an out-of-bounds write.
+* Emit debug type information for the `tensorLayoutNV` and `tensorViewNV` types from `GL_NV_cooperative_matrix2`
+
+### Build
+
+* Do not pass `-pthread` to consumers of the glslang CMake targets
+
+## 16.6.0 2026-09-10
+
+### New Extensions
+
+* Implement `GL_EXT_cooperative_matrix_maintenance1`
+* Implement `GL_EXT_optional_input_attachment_index`
+* Implement `DebugEntryPoint` for `NonSemantic.Shader.DebugInfo` 102
+
+### `SPV_KHR_abort` / `abortEXT`
+
+* Require the first parameter of `abortEXT` to be a string literal, emit an error if it is not
+* Require the first parameter of `printf` to be a string literal, emit an error if it is not
+* Fix abort message struct layout for matrix, vector, and aggregate arguments
+* Pack the abort message with scalar layout when the shader requests `GL_EXT_scalar_block_layout`
+* Pack the abort message with scalar layout unconditionally so that consumers use one fixed set of rules
+* Fix abort message type to use separate value and laid out types, removing invalid `ArrayStride` on constant types
+* Fix `abort` to handle boolean and opaque types correctly
+
+### API Changes
+
+* Add access to the source entry point in the C API
+
+### Bug Fixes
+
+* Fix relaxed Vulkan access chain traversal for buffer references
+* Fix 32-bit identity fillers used in 16-bit matrix constructors
+* Fix out-of-bounds slot access for `atomic_uint` in `reserveResourceSlot`
+* Fix out-of-bounds read when folding component-wise intrinsics on matrices
+* Fix out-of-bounds dereference on undeclared ray tracing location
+* Fix out-of-bounds read on empty `entryPoints` in `postProcessFeatures`
+* Fix out-of-bounds read on short `coopMatPerElementNV` argument list
+* Fix crash on empty struct initializers in cascading error mode
+* Guard empty block member list in `getBlockSize`
+* Validate argument count in `decomposeStructBufferMethods`
+* Require constant scope and semantics operands in `memorySemanticsCheck`
+* Fix string escaping in preprocessed output
+* Fix `Aligned` decoration on `buffer_reference` swizzle-store read-modify-write load
+* Fold bit-cast conversions as constant expressions
+* Fold hyperbolic functions (`sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`) as constant expressions
+* Improve parsing of `#pragma STDGL`
+
+### Performance
+
+* Replace linear search with a hash table for composite and struct constant creation in the SPIR-V builder
+
+## 16.5.0 2026-07-31
+
+### New Extensions
+
+* Implement `GLSL_EXT_split_barrier` / `SPV_EXT_split_barrier`
+* Implement `GLSL_QCOM_multiple_wait_queues`
+* Implement `GLSL_QCOM_image_processing3`
+* Implement `GL_EXT_function_control_attributes`
+
+### API Changes
+
+* Expose `TVarEntryInfo` as part of the public API in `ShaderLang.h`
+
+### Bug Fixes
+
+* Fix undefined shifts and signed overflow in `#if` expression evaluation
+* Fix out-of-bounds read when indexing `idInstruction` and `idDescriptor`
+* Fix null dereference in iomapper when `uniformVarMap` is empty
+* Fix out-of-bounds read on empty array initializer in `convertInitializerList`
+* Fix stack overflow on deeply nested macro invocations, capping macro expansion depth at 200 and emitting an error
+* Fix out-of-bounds read in `handlePragma` when `#pragma STDGL` has fewer than 4 tokens
+* Fix crash in preprocessor output when a backslash-newline continuation appears at end of input due to column underflow
+* Fix crash on excess `#endif` directives when a malformed `#if` expression desynchronizes `elseSeen`/`ifdepth` preprocessor counters
+* Fix out-of-bounds write in `memberRemapper` for nested `buffer_reference` blocks
+* Fix out-of-bounds read on long vector index in `checkIndex`
+
+### Other
+
+* Update SPIR-V size optimization and HLSL legalization pass lists to match spirv-tools, and add performance optimization option
+* Increase `input_attachment_index` limit to `INT_MAX`
+* Print compile and link error logs to stderr instead of stdout
+
+## 16.4.0 2026-07-14
+
+### Descriptor Heap
+
+* Implement `GL_EXT_structured_descriptor_heap` with SPIR-V layout generation, heap offset access, buffer references, matrix layout decorations, and correct `readonly`/`writeonly` qualifier propagation for buffer and image descriptors
+* Fix descriptor heap-bound buffer access to use typed pointers
+* Omit `NonUniform` decoration when using descriptor heaps, as the SPIR-V spec does not require it
+* Add `--relax-set-binding-limits` option to allow large `layout(set)` and `layout(binding)` values for descriptor heap-style workflows with sparse set spaces
+* Reject combined image samplers with `descriptor_heap`
+
+### Compute Shader Derivatives
+
+* Fix `GL_KHR_compute_shader_derivatives` regressions on shaders using the `GL_NV` variant
+* Update compute shader derivative rules to allow texture operations with implicit derivatives without extensions, falling back to LoD 0
+
+### New Extensions
+
+* Implement `GL_EXT_ocp_microscaling_types`
+* Implement `GL_NV_cooperative_matrix_decode_vector`
+* Add basic support for `GL_NV_desktop_lowp_mediump`
+* Implement `GL_EXT_opacity_micromap_ray_query_mode`
+
+### Bug Fixes
+
+* Fix generated decoration string from `UTF8EncodingKHR` to `UTFEncodingKHR`
+* Fix missing SPIR-V extension emission for `float16` derivative functions with `SPV_AMD_gpu_shader_half_float`
+* Apply `NoContraction` decoration to `dot()` when `noContraction` is set
+* Fix `OpStore` of buffer device address pointer to use 8-byte alignment, consistent with loads
+* Fix `RayTracingOpacityMicromapKHR` capability emission to only occur when `gl_RayFlagsForceOpacityMicromap2StateEXT` is actually used, fixing SPIR-V validation failures in ray query shaders outside ray-tracing pipeline stages
+* Fix `setInvertY()` to apply Y-inversion to GLSL vertex, geometry, and tessellation-evaluation shaders (previously only affected HLSL)
+* Fix `.length()` on arrays of long/cooperative vectors to use `OpArrayLength` instead of a constant component count
+* Fix unnecessary cooperative matrix conversions when creating arrays of KHR cooperative matrices
+* Add error for cooperative matrix `*=` with bf16/fp8 scalar operands
+* Fix out-of-bounds access in `elseSeen` at maximum `#if`/`#ifdef` nesting depth
+* Fix out-of-bounds read on empty struct texture template types
+* Fix crash in `layoutObjectCheck` when accessing members of an empty block
+* Emit an error when HLSL [numthreads] is given more than three arguments instead of crashing the compiler.
+* Emit error when attempting to convert a literal string to an incompatible type
+* Fix `abortKHR` to preserve the original user-defined string without modification
+* Fix out-of-bounds indexing in `TDefaultIoResolverBase::addStage` when a negative `EShLanguage` value is passed
+
+### Other
+
+* Add `--discard-is-terminate` option to emit `OpTerminateInvocation` instead of `OpDemoteToHelperInvocation` for GLSL `discard` when targeting SPIR-V 1.6+
+* Add REUSE license compliance infrastructure
+
 ## 16.3.0 2026-05-01
 ### Deprecation Notice
 * Deprecate the HLSL front-end. See issue #4210 for details.

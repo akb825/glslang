@@ -139,6 +139,53 @@ void addDerivativeGroupExecutionMode(spv::Builder& builder, const glslang::TInte
 
 } // namespace
 
+class TGlslangToSpvTraverser;
+
+class DescHeapLayoutEmitter {
+public:
+    explicit DescHeapLayoutEmitter(TGlslangToSpvTraverser& traverser);
+
+    bool isDescriptorPayload(const glslang::TType& type) const;
+    bool containsDescriptorPayload(const glslang::TType& type) const;
+
+    spv::Id getOrCreateValueSize(const glslang::TType& type);
+    spv::Id getOrCreateValueAlignment(const glslang::TType& type);
+
+    // Runtime arrays return spv::NoResult for total array size.
+    spv::Id getOrCreateArraySize(const glslang::TType& arrayType);
+    spv::Id getOrCreateArrayAlignment(const glslang::TType& arrayType);
+    std::vector<spv::Id> getOrCreateArrayStrides(const glslang::TType& arrayType);
+
+    // Returns OffsetIdEXT operands relative to the struct start.
+    std::vector<spv::Id> getOrCreateStructMemberOffsets(const glslang::TType& structType);
+
+private:
+    // compute* does not write TType* caches; it is safe for temporary array element types.
+    spv::Id computeValueSize(const glslang::TType& type);
+    spv::Id computeValueAlignment(const glslang::TType& type);
+    spv::Id getOrCreateStructSize(const glslang::TType& structType);
+    spv::Id getOrCreateStructAlignment(const glslang::TType& structType);
+
+    spv::Id makeUint(unsigned value);
+    spv::Id makeSpecOp(spv::Op op, const std::vector<spv::Id>& operands);
+    spv::Id getMemberSize(const glslang::TType& memberType);
+    spv::Id getMemberAlignment(const glslang::TType& memberType);
+
+    void getInnermostArrayElementType(const glslang::TType& arrayType, glslang::TType& elementType) const;
+
+    TGlslangToSpvTraverser& traverser;
+
+    // TType* caches are only for stable AST/member/symbol types.
+    std::unordered_map<const glslang::TType*, spv::Id> valueSizeCache;
+    std::unordered_map<const glslang::TType*, spv::Id> valueAlignmentCache;
+    std::unordered_map<const glslang::TType*, spv::Id> arraySizeCache;
+    std::unordered_map<const glslang::TType*, spv::Id> arrayAlignmentCache;
+    std::unordered_map<const glslang::TType*, std::vector<spv::Id>> arrayStridesCache;
+    std::unordered_map<const glslang::TTypeList*, spv::Id> structSizeCache;
+    std::unordered_map<const glslang::TTypeList*, spv::Id> structAlignmentCache;
+    std::unordered_map<const glslang::TTypeList*, std::vector<spv::Id>> structMemberOffsetsCache;
+};
+
 //
 // The main holder of information for translating glslang to SPIR-V.
 //
@@ -165,6 +212,8 @@ public:
     void dumpSpv(std::vector<unsigned int>& out);
 
 protected:
+    friend class DescHeapLayoutEmitter;
+
     TGlslangToSpvTraverser(TGlslangToSpvTraverser&);
     TGlslangToSpvTraverser& operator=(TGlslangToSpvTraverser&);
 
@@ -181,6 +230,7 @@ protected:
     spv::SelectionControlMask TranslateSelectionControl(const glslang::TIntermSelection&) const;
     spv::SelectionControlMask TranslateSwitchControl(const glslang::TIntermSwitch&) const;
     spv::LoopControlMask TranslateLoopControl(const glslang::TIntermLoop&, std::vector<unsigned int>& operands) const;
+    spv::FunctionControlMask TranslateFunctionControl(unsigned int) const;
     spv::StorageClass TranslateStorageClass(const glslang::TType&);
     void TranslateLiterals(const glslang::TVector<const glslang::TIntermConstantUnion*>&, std::vector<unsigned>&) const;
     void addIndirectionIndexCapabilities(const glslang::TType& baseType, const glslang::TType& indexType);
@@ -192,16 +242,21 @@ protected:
     spv::Id convertGlslangToSpvType(const glslang::TType& type, bool forwardReferenceOnly = false);
     spv::Id convertGlslangToSpvType(const glslang::TType& type, glslang::TLayoutPacking, const glslang::TQualifier&,
         bool lastBufferBlockMember, bool forwardReferenceOnly = false);
+    spv::Id convertGlslangToDebugType(const glslang::TType& type, bool forwardReferenceOnly = false);
     void applySpirvDecorate(const glslang::TType& type, spv::Id id, std::optional<int> member);
     bool filterMember(const glslang::TType& member);
     spv::Id convertGlslangStructToSpvType(const glslang::TType&, const glslang::TTypeList* glslangStruct,
                                           glslang::TLayoutPacking, const glslang::TQualifier&);
     spv::LinkageType convertGlslangLinkageToSpv(glslang::TLinkType glslangLinkType);
-    spv::Id decorateDescHeapType(const glslang::TType& type, spv::Id& memberBaseOffset, spv::Id& alignment,
-                                 int& maxPlainDataAlignment);
+    bool isDescHeapDescriptorType(const glslang::TType& type) const;
+    bool containsDescHeapDescriptorType(const glslang::TType& type) const;
+    bool useHeapOffsetDecoration(const glslang::TType& type) const;
+    spv::Id makeDescHeapImageArrayWrapperType(const glslang::TIntermSymbol& symbol, spv::Id arrayType);
+
     void decorateStructType(const glslang::TType&, const glslang::TTypeList* glslangStruct, glslang::TLayoutPacking,
                             const glslang::TQualifier&, spv::Id, const std::vector<spv::Id>& spvMembers);
     spv::Id makeArraySizeId(const glslang::TArraySizes&, int dim, bool allowZero = false, bool boolType = false);
+    spv::Id makeHeapOffsetId(const glslang::TType& type);
     spv::Id accessChainLoad(const glslang::TType& type);
     void    accessChainStore(const glslang::TType& type, spv::Id rvalue);
     void multiTypeStore(const glslang::TType&, spv::Id rValue);
@@ -236,9 +291,17 @@ protected:
     spv::Id createUnaryMatrixOperation(spv::Op op, OpDecorations&, spv::Id typeId, spv::Id operand,
                                        glslang::TBasicType typeProxy);
     spv::Id createConversion(glslang::TOperator op, OpDecorations&, spv::Id destTypeId, spv::Id operand,
-                             glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType);
+                             glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType,
+                             bool sameCoopMatUse = true);
+    spv::Id createCoopMatConversion(spv::Id destType, spv::Id operand,
+                                    glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType,
+                                    bool sameUse, bool transpose);
+
     spv::Id createIntWidthConversion(spv::Id operand, int vectorSize, spv::Id destType,
                                      glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType);
+    bool specConstUConvertNeedsWorkaround();
+    spv::Id createSpecConstUConvert(spv::Id typeId, spv::Id operand, int vectorSize, int operandWidth,
+                                    int resultWidth);
     spv::Id makeSmearedConstant(spv::Id constant, int vectorSize);
     spv::Id createAtomicOperation(glslang::TOperator op, spv::Decoration precision, spv::Id typeId,
         std::vector<spv::Id>& operands, glslang::TBasicType typeProxy,
@@ -266,16 +329,22 @@ protected:
     spv::Id createShortCircuit(glslang::TOperator, glslang::TIntermTyped& left, glslang::TIntermTyped& right);
     spv::Id getExtBuiltins(const char* name);
     std::pair<spv::Id, spv::Id> getForcedType(glslang::TBuiltInVariable builtIn, const glslang::TType&);
-    spv::Id translateForcedType(spv::Id object);
+    spv::Id translateForcedType(spv::Id object, const glslang::TType& type);
     spv::Id createCompositeConstruct(spv::Id typeId, std::vector<spv::Id> constituents);
     void recordDescHeapAccessChainInfo(glslang::TIntermBinary* node);
     void createAbortEXT(const glslang::TIntermSequence &glslangOperands);
+    void enableCoopMatConversions();
 
     glslang::SpvOptions& options;
     spv::Function* shaderEntry;
     spv::Function* currentFunction;
     spv::Instruction* entryPoint;
     int sequenceDepth;
+
+    // GL_EXT_opacity_micromap_ray_query_mode: the spec constant emitted for gl_EnableOpacityMicromapEXT,
+    // if it was materialized during traversal; spv::NoResult otherwise. finishSpv() references it (or
+    // synthesizes one) for the OpacityMicromapIdKHR execution mode.
+    spv::Id opacityMicromapEnableConstId;
 
     spv::SpvBuildLogger* logger;
 
@@ -298,10 +367,12 @@ protected:
                                                // rather than a pointer
     std::unordered_map<std::string, spv::Function*> functionMap;
     std::unordered_map<const glslang::TTypeList*, spv::Id> structMap[glslang::ElpCount][glslang::ElmCount];
-    // for mapping glslang block indices to spv indices (e.g., due to hidden members):
-    std::unordered_map<long long, std::vector<int>> memberRemapper;
-    // for mapping glslang symbol struct to symbol Id
-    std::unordered_map<const glslang::TTypeList*, long long> glslangTypeToIdMap;
+    // Share source struct debug types between heap views and their physical layouts.
+    std::unordered_map<const glslang::TTypeList*, spv::Id> debugStructMap;
+    std::unordered_map<const glslang::TTypeList*, spv::Id> debugForwardPointers;
+    // for mapping glslang block indices to spv indices (e.g., due to hidden members),
+    // keyed by the block's member list so distinct block types never share a slot:
+    std::unordered_map<const glslang::TTypeList*, std::vector<int>> memberRemapper;
     std::stack<bool> breakForLoop;  // false means break for switch
     std::unordered_map<std::string, const glslang::TIntermSymbol*> counterOriginator;
     // Map pointee types for EbtReference to their forward pointers
@@ -315,15 +386,14 @@ protected:
     // Used later for generating OpTraceKHR/OpExecuteCallableKHR/OpHitObjectRecordHit*/OpHitObjectGetShaderBindingTableData
     std::unordered_map<unsigned int, glslang::TIntermSymbol *> locationToSymbol[4];
     std::unordered_map<spv::Id, std::vector<spv::Decoration> > idToQCOMDecorations;
-    // For nested or inner resource heap structure's alignment and offset records.
-    typedef struct heapMetaData {
-        spv::Id typeStride;
-        spv::Id maxRsrcTypeAlignment;
-        int maxPlainDataAlignment;
-    } HeapMetaData;
-    std::unordered_map<const glslang::TType*, HeapMetaData> heapStructureTypeMetaData;
-    std::unordered_map<spv::Id, spv::Id> heapStructureTypeSize;
-    std::vector<spv::Id> heapStructureMemberOffsets;
+
+    // Descriptor heap root types used as OpUntypedAccessChainKHR base type operands.
+    std::unordered_map<long long, spv::Id> heapDescHeapBaseType;
+    // Descriptor heap block payload types. Opaque descriptor types are already deduplicated by SpvBuilder.
+    std::unordered_map<const glslang::TTypeList*, spv::Id> heapDescHeapBlockDescriptorTypes;
+
+    DescHeapLayoutEmitter descHeapLayout;
+
 };
 
 //
@@ -577,9 +647,18 @@ spv::Decoration TGlslangToSpvTraverser::TranslateNonUniformDecoration(const glsl
     if (qualifier.isNonUniform()) {
         builder.addIncorporatedExtension("SPV_EXT_descriptor_indexing", spv::Spv_1_5);
         builder.addCapability(spv::Capability::ShaderNonUniformEXT);
-        return spv::Decoration::NonUniformEXT;
-    } else
-        return spv::Decoration::Max;
+
+        auto& extensions = glslangIntermediate->getRequestedExtensions();
+        if (extensions.find("GL_EXT_descriptor_heap") != extensions.end()) {
+            builder.addExtension("SPV_EXT_descriptor_heap");
+            builder.addCapability(spv::Capability::DescriptorHeapEXT);
+        }
+        else {
+            return spv::Decoration::NonUniformEXT;
+        }
+    }
+
+    return spv::Decoration::Max;
 }
 
 // If lvalue flags contains nonUniform, return SPIR-V NonUniform decoration.
@@ -589,9 +668,18 @@ spv::Decoration TGlslangToSpvTraverser::TranslateNonUniformDecoration(
     if (coherentFlags.isNonUniform()) {
         builder.addIncorporatedExtension("SPV_EXT_descriptor_indexing", spv::Spv_1_5);
         builder.addCapability(spv::Capability::ShaderNonUniformEXT);
-        return spv::Decoration::NonUniformEXT;
-    } else
-        return spv::Decoration::Max;
+
+        auto& extensions = glslangIntermediate->getRequestedExtensions();
+        if (extensions.find("GL_EXT_descriptor_heap") != extensions.end()) {
+            builder.addExtension("SPV_EXT_descriptor_heap");
+            builder.addCapability(spv::Capability::DescriptorHeapEXT);
+        }
+        else {
+            return spv::Decoration::NonUniformEXT;
+        }
+    }
+
+    return spv::Decoration::Max;
 }
 
 spv::MemoryAccessMask TGlslangToSpvTraverser::TranslateMemoryAccess(
@@ -603,7 +691,7 @@ spv::MemoryAccessMask TGlslangToSpvTraverser::TranslateMemoryAccess(
         return mask;
 
     if (coherentFlags.isVolatile() || coherentFlags.anyCoherent()) {
-        mask = mask | spv::MemoryAccessMask::MakePointerAvailableKHR | 
+        mask = mask | spv::MemoryAccessMask::MakePointerAvailableKHR |
                       spv::MemoryAccessMask::MakePointerVisibleKHR;
     }
 
@@ -1039,6 +1127,10 @@ spv::BuiltIn TGlslangToSpvTraverser::TranslateBuiltInDecoration(glslang::TBuiltI
         return spv::BuiltIn::CullMaskKHR;
     case glslang::EbvPositionFetch:
         return spv::BuiltIn::HitTriangleVertexPositionsKHR;
+    case glslang::EbvHitInstanceLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        return spv::BuiltIn::HitInstanceLevelAMDX;
     case glslang::EbvInstanceCustomIndex:
         return spv::BuiltIn::InstanceCustomIndexKHR;
     case glslang::EbvHitKind:
@@ -1352,6 +1444,18 @@ spv::SelectionControlMask TGlslangToSpvTraverser::TranslateSwitchControl(const g
     return spv::SelectionControlMask::MaskNone;
 }
 
+spv::FunctionControlMask TGlslangToSpvTraverser::TranslateFunctionControl(unsigned int functionControl) const
+{
+    spv::FunctionControlMask control = spv::FunctionControlMask::MaskNone;
+
+    if (functionControl & glslang::EfcInline)
+        control = control | spv::FunctionControlMask::Inline;
+    if (functionControl & glslang::EfcDontInline)
+        control = control | spv::FunctionControlMask::DontInline;
+
+    return control;
+}
+
 // return a non-0 dependency if the dependency argument must be set
 spv::LoopControlMask TGlslangToSpvTraverser::TranslateLoopControl(const glslang::TIntermLoop& loopNode,
     std::vector<unsigned int>& operands) const
@@ -1390,6 +1494,10 @@ spv::LoopControlMask TGlslangToSpvTraverser::TranslateLoopControl(const glslang:
             operands.push_back(loopNode.getPartialCount());
         }
     }
+    if (loopNode.getMultipleWaitQueuesQCOM() != loopNode.noMultipleQaitQueues) {
+        control = control | spv::LoopControlMask::MultipleWaitQueuesQCOM;
+        operands.push_back(loopNode.getMultipleWaitQueuesQCOM());
+    }
 
     return control;
 }
@@ -1397,7 +1505,7 @@ spv::LoopControlMask TGlslangToSpvTraverser::TranslateLoopControl(const glslang:
 // Translate glslang type to SPIR-V storage class.
 spv::StorageClass TGlslangToSpvTraverser::TranslateStorageClass(const glslang::TType& type)
 {
-    if (type.getBasicType() == glslang::EbtRayQuery || type.getBasicType() == glslang::EbtHitObjectNV 
+    if (type.getBasicType() == glslang::EbtRayQuery || type.getBasicType() == glslang::EbtHitObjectNV
         || type.getBasicType() == glslang::EbtHitObjectEXT)
         return spv::StorageClass::Private;
     if (type.getQualifier().isSpirvByReference()) {
@@ -1447,7 +1555,8 @@ spv::StorageClass TGlslangToSpvTraverser::TranslateStorageClass(const glslang::T
         if (type.getQualifier().isPushConstant())
             return spv::StorageClass::PushConstant;
         if (type.getBasicType() == glslang::EbtBlock ||
-            type.getQualifier().layoutDescriptorHeap)
+            type.getQualifier().layoutDescriptorHeap ||
+            type.getQualifier().isBufferType())
             return spv::StorageClass::Uniform;
         return spv::StorageClass::UniformConstant;
     }
@@ -1533,6 +1642,7 @@ void TGlslangToSpvTraverser::addIndirectionIndexCapabilities(const glslang::TTyp
                                                              const glslang::TType& indexType)
 {
     if (indexType.getQualifier().isNonUniform()) {
+
         // deal with an asserted non-uniform index
         // SPV_EXT_descriptor_indexing already added in TranslateNonUniformDecoration
         if (baseType.getBasicType() == glslang::EbtSampler) {
@@ -1672,14 +1782,17 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
     spv::SpvBuildLogger* buildLogger, glslang::SpvOptions& options) :
         TIntermTraverser(true, false, true),
         options(options),
-        shaderEntry(nullptr), currentFunction(nullptr),
-        sequenceDepth(0), logger(buildLogger),
+        shaderEntry(nullptr), currentFunction(nullptr), entryPoint(nullptr),
+        sequenceDepth(0),
+        opacityMicromapEnableConstId(spv::NoResult),
+        logger(buildLogger),
         builder(spvVersion, (glslang::GetKhronosToolId() << 16) | glslang::GetSpirvGeneratorVersion(), logger),
         inEntryPoint(false), entryPointTerminated(false), linkageOnly(false),
         glslangIntermediate(glslangIntermediate),
         nanMinMaxClamp(glslangIntermediate->getNanMinMaxClamp()),
         nonSemanticDebugPrintf(0),
-        taskPayloadID(0)
+        taskPayloadID(0),
+        descHeapLayout(*this)
 {
     bool isMeshShaderExt = (glslangIntermediate->getRequestedExtensions().find(glslang::E_GL_EXT_mesh_shader) !=
                             glslangIntermediate->getRequestedExtensions().end());
@@ -1736,6 +1849,8 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
         const std::map<std::string, std::string>& include_txt = glslangIntermediate->getIncludeText();
         for (auto iItr = include_txt.begin(); iItr != include_txt.end(); ++iItr)
             builder.addInclude(iItr->first, iItr->second);
+    } else if (this->options.emitSourceFileName) {
+        builder.setEmitSourceFileName(glslangIntermediate->getSourceFile());
     }
 
     builder.setUseReplicatedComposites(glslangIntermediate->usingReplicatedComposites());
@@ -1782,6 +1897,15 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
 
     if (glslangIntermediate->getLayoutPrimitiveCulling()) {
         builder.addCapability(spv::Capability::RayTraversalPrimitiveCullingKHR);
+    }
+
+    // gl_RayFlagsForceOpacityMicromap2StateEXT was referenced. The SPIR-V RayFlags
+    // bit ForceOpacityMicromap2StateKHR requires the RayTracingOpacityMicromapEXT
+    // capability. Emit it here so it applies uniformly to ray-tracing-pipeline
+    // stages and any stage running ray queries.
+    if (glslangIntermediate->getUsesOpacityMicromap2StateFlag()) {
+        builder.addCapability(spv::Capability::RayTracingOpacityMicromapEXT);
+        builder.addExtension("SPV_EXT_opacity_micromap");
     }
 
     if (glslangIntermediate->getSubgroupUniformControlFlow()) {
@@ -1954,9 +2078,9 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
                 auto rate_x = glslangIntermediate->getTileShadingRateQCOM(0);
                 auto rate_y = glslangIntermediate->getTileShadingRateQCOM(1);
                 auto rate_z = glslangIntermediate->getTileShadingRateQCOM(2);
-                rate_x = ( rate_x == 0 ? 1 : rate_x );
-                rate_y = ( rate_y == 0 ? 1 : rate_y );
-                rate_z = ( rate_z == 0 ? 1 : rate_z );
+                rate_x = ( rate_x == 0 ? 1u : rate_x );
+                rate_y = ( rate_y == 0 ? 1u : rate_y );
+                rate_z = ( rate_z == 0 ? 1u : rate_z );
                 builder.addExecutionMode(shaderEntry, spv::ExecutionMode::TileShadingRateQCOM, rate_x, rate_y, rate_z);
             } else {
                 builder.addExecutionMode(shaderEntry, spv::ExecutionMode::LocalSize, glslangIntermediate->getLocalSize(0),
@@ -2052,10 +2176,6 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
     case EShLangCallable:
     {
         auto& extensions = glslangIntermediate->getRequestedExtensions();
-        if (extensions.find("GL_EXT_opacity_micromap") != extensions.end()) {
-            builder.addCapability(spv::Capability::RayTracingOpacityMicromapEXT);
-            builder.addExtension("SPV_EXT_opacity_micromap");
-        }
         if (extensions.find("GL_NV_ray_tracing") == extensions.end()) {
             builder.addCapability(spv::Capability::RayTracingKHR);
             builder.addExtension("SPV_KHR_ray_tracing");
@@ -2145,26 +2265,41 @@ TGlslangToSpvTraverser::TGlslangToSpvTraverser(unsigned int spvVersion,
         const glslang::TSpirvExecutionMode spirvExecutionMode = glslangIntermediate->getSpirvExecutionMode();
 
         // Add spirv_execution_mode
-        for (auto& mode : spirvExecutionMode.modes) {
-            if (!mode.second.empty()) {
-                std::vector<unsigned> literals;
-                TranslateLiterals(mode.second, literals);
-                builder.addExecutionMode(shaderEntry, static_cast<spv::ExecutionMode>(mode.first), literals);
-            } else
-                builder.addExecutionMode(shaderEntry, static_cast<spv::ExecutionMode>(mode.first));
+        for (const auto& mode : spirvExecutionMode.modes) {
+            for (const auto& operands : mode.second) {
+                if (!operands.empty()) {
+                    std::vector<unsigned> literals;
+                    TranslateLiterals(operands, literals);
+                    builder.addExecutionMode(shaderEntry, static_cast<spv::ExecutionMode>(mode.first), literals);
+                } else {
+                    builder.addExecutionMode(shaderEntry, static_cast<spv::ExecutionMode>(mode.first));
+                }
+            }
         }
 
         // Add spirv_execution_mode_id
-        for (auto& modeId : spirvExecutionMode.modeIds) {
-            std::vector<spv::Id> operandIds;
-            assert(!modeId.second.empty());
-            for (auto extraOperand : modeId.second) {
-                if (extraOperand->getType().getQualifier().isSpecConstant())
-                    operandIds.push_back(getSymbolId(extraOperand->getAsSymbolNode()));
-                else
-                    operandIds.push_back(createSpvConstant(*extraOperand));
+        for (const auto& modeId : spirvExecutionMode.modeIds) {
+            for (const auto& extraOperands : modeId.second) {
+                std::vector<spv::Id> operandIds;
+                assert(!extraOperands.empty());
+                for (auto extraOperand : extraOperands) {
+                    if (extraOperand->getType().getQualifier().isSpecConstant()) {
+                        // A bare specialization constant is referenced by the <id> of its symbol.
+                        // A specialization-constant expression (e.g. sc + 1) is not a symbol node, so
+                        // emit it as a spec-constant-op and reference that result <id> instead of
+                        // dereferencing a null symbol.
+                        if (auto* specSymbol = extraOperand->getAsSymbolNode()) {
+                            operandIds.push_back(getSymbolId(specSymbol));
+                        } else {
+                            const_cast<glslang::TIntermTyped*>(extraOperand)->traverse(this);
+                            operandIds.push_back(accessChainLoad(extraOperand->getType()));
+                        }
+                    } else {
+                        operandIds.push_back(createSpvConstant(*extraOperand));
+                    }
+                }
+                builder.addExecutionModeId(shaderEntry, static_cast<spv::ExecutionMode>(modeId.first), operandIds);
             }
-            builder.addExecutionModeId(shaderEntry, static_cast<spv::ExecutionMode>(modeId.first), operandIds);
         }
     }
 }
@@ -2174,9 +2309,11 @@ void TGlslangToSpvTraverser::finishSpv(bool compileOnly)
 {
     // If not linking, an entry point is not expected
     if (!compileOnly) {
-        // Finish the entry point function
+        // Finish the entry point function. It was never entered if the traversal
+        // did not visit it (e.g., HLSL with no function matching the entry point).
         if (!entryPointTerminated) {
             builder.setBuildPoint(shaderEntry->getLastBlock());
+            builder.enterFunction(shaderEntry);
             builder.leaveFunction();
         }
 
@@ -2184,6 +2321,30 @@ void TGlslangToSpvTraverser::finishSpv(bool compileOnly)
         entryPoint->reserveOperands(iOSet.size());
         for (auto id : iOSet)
             entryPoint->addIdOperand(id);
+
+        // GL_EXT_opacity_micromap_ray_query_mode: the OpacityMicromapIdKHR execution mode is emitted
+        // whenever the extension is enabled (enabling the extension is the declaration), referencing the
+        // <id> of gl_EnableOpacityMicromapEXT. The operand constant depends on how the built-in was
+        // (re)declared: a constant_id redeclaration -> OpSpecConstantFalse (decorated with the SpecId);
+        // 'const bool = true' -> OpConstantTrue; otherwise (default or '= false') -> OpConstantFalse. If
+        // the built-in was read in the shader its spec constant is reused (opacityMicromapEnableConstId)
+        // so only one SpecId is emitted. This path targets SPV_KHR_opacity_micromap; the
+        // ForceOpacityMicromap2State ray flag keeps using SPV_EXT_opacity_micromap for compatibility.
+        if (glslangIntermediate->IsRequestedExtension(glslang::E_GL_EXT_opacity_micromap_ray_query_mode)) {
+            spv::Id enableId = opacityMicromapEnableConstId;
+            if (enableId == spv::NoResult) {
+                int specId = glslangIntermediate->getEnableOpacityMicromapSpecId();
+                if (specId != glslang::TQualifier::layoutNotSet) {
+                    enableId = builder.makeBoolConstant(false, true);
+                    builder.addDecoration(enableId, spv::Decoration::SpecId, specId);
+                } else {
+                    enableId = builder.makeBoolConstant(glslangIntermediate->getEnableOpacityMicromapDefault(), false);
+                }
+            }
+            builder.addCapability(spv::Capability::RayTracingOpacityMicromapExecutionModeKHR);
+            builder.addExtension(spv::E_SPV_KHR_opacity_micromap);
+            builder.addExecutionModeId(shaderEntry, spv::ExecutionMode::OpacityMicromapIdKHR, { enableId });
+        }
     }
 
     // Add capabilities, extensions, remove unneeded decorations, etc.,
@@ -2227,8 +2388,6 @@ void TGlslangToSpvTraverser::visitSymbol(glslang::TIntermSymbol* symbol)
     }
 
     SpecConstantOpModeGuard spec_constant_op_mode_setter(&builder);
-    if (symbol->getType().isStruct())
-        glslangTypeToIdMap[symbol->getType().getStruct()] = symbol->getId();
 
     if (symbol->getType().getQualifier().isSpecConstant())
         spec_constant_op_mode_setter.turnOnSpecConstantOpMode();
@@ -2269,7 +2428,7 @@ void TGlslangToSpvTraverser::visitSymbol(glslang::TIntermSymbol* symbol)
         // Note this turns it from an l-value to an r-value.
         // Currently, all symbols needing this are inputs; avoid the map lookup when non-input.
         if (symbol->getType().getQualifier().storage == glslang::EvqVaryingIn)
-            id = translateForcedType(id);
+            id = translateForcedType(id, symbol->getType());
     }
 
     // Only process non-linkage-only nodes for generating actual static uses
@@ -2294,6 +2453,38 @@ void TGlslangToSpvTraverser::visitSymbol(glslang::TIntermSymbol* symbol)
             builder.setAccessChainRValue(id);
         else
             builder.setAccessChainLValue(id);
+
+        if (qualifier.builtIn == glslang::EbvResourceHeapEXT ||
+            qualifier.builtIn == glslang::EbvSamplerHeapEXT) {
+            builder.setAccessChainDescHeapName(symbol->getName().c_str());
+            const glslang::TType& symbolType = symbol->getType();
+            // Direct descriptor-heap image arrays have no variable or member to
+            // carry NonReadable/NonWritable, so wrap them in a one-member block.
+            const bool wrapDescHeapImageArray =
+                symbolType.getQualifier().layoutDescriptorHeap &&
+                symbolType.isArray() &&
+                symbolType.isImage() &&
+                (symbolType.getQualifier().isReadOnly() || symbolType.getQualifier().isWriteOnly());
+
+            if (builder.getAccessChainDescHeapBaseType() == spv::NoResult) {
+                const long long symbolId = symbol->getId();
+                auto cachedBaseType = heapDescHeapBaseType.find(symbolId);
+                if (cachedBaseType == heapDescHeapBaseType.end()) {
+                    spv::Id baseType = convertGlslangToSpvType(symbolType);
+                    if (wrapDescHeapImageArray)
+                        baseType = makeDescHeapImageArrayWrapperType(*symbol, baseType);
+                    cachedBaseType = heapDescHeapBaseType.emplace(symbolId, baseType).first;
+                }
+                builder.setAccessChainDescHeapBaseType(cachedBaseType->second);
+            }
+            if (wrapDescHeapImageArray)
+                builder.accessChainPushDescHeapIndex(builder.makeIntConstant(0));
+            if (!useHeapOffsetDecoration(symbolType)) {
+                spv::Id heapOffset = makeHeapOffsetId(symbolType);
+                if (heapOffset != spv::NoResult)
+                    builder.setAccessChainDescHeapBaseOffset(heapOffset);
+            }
+        }
     }
 
 #ifdef ENABLE_HLSL
@@ -2331,37 +2522,81 @@ void TGlslangToSpvTraverser::visitSymbol(glslang::TIntermSymbol* symbol)
 #endif
 }
 
+// Create a one-member heap block so image memory qualifiers can be expressed as
+// legal member decorations instead of decorating an OpLoad result.
+spv::Id TGlslangToSpvTraverser::makeDescHeapImageArrayWrapperType(const glslang::TIntermSymbol& symbol,
+                                                                  spv::Id arrayType)
+{
+    const glslang::TQualifier& qualifier = symbol.getType().getQualifier();
+    spv::Id memberOffset = builder.makeUintConstant(0);
+    const std::vector<spv::Id> members = { arrayType };
+    const std::string wrapperName = std::string(symbol.getName().c_str()) + "_heap";
+    // This wrapper has no source declaration or member debug information.
+    spv::Id wrapperType = builder.makeStructType(members, {}, wrapperName.c_str());
+
+    builder.addMemberName(wrapperType, 0, symbol.getName().c_str());
+    builder.addDecoration(wrapperType, spv::Decoration::Block);
+    builder.addMemberDecorationIdEXT(wrapperType, 0, spv::Decoration::OffsetIdEXT, {memberOffset});
+
+    if (qualifier.isReadOnly())
+        builder.addMemberDecoration(wrapperType, 0, spv::Decoration::NonWritable);
+    if (qualifier.isWriteOnly())
+        builder.addMemberDecoration(wrapperType, 0, spv::Decoration::NonReadable);
+
+    return wrapperType;
+}
+
 // Create new untyped access chain instruction to descriptor heap, based on EXT_descriptor_heap extension.
 void TGlslangToSpvTraverser::recordDescHeapAccessChainInfo(glslang::TIntermBinary* node)
 {
-    // EXT_descriptor_heap
-    glslang::TType* nodeTy = node->getWritableType().clone();
-    // For buffer/structure type, using its basic structure type:
-    // data ptr will be first loaded into a BufferPointerType before finally gets chained accessed.
-    if (node->getLeft()->getQualifier().isUniformOrBuffer())
-        nodeTy = node->getLeft()->getType().clone();
-    if (nodeTy->isArray())
-        nodeTy->clearArraySizes();
-    spv::BuiltIn bt = spv::BuiltIn::Max;
-    unsigned int firstArrIndex = 0;
-    auto rsrcOffsetIdx = builder.isStructureHeapMember(builder.getTypeId(builder.getAccessChain().base),
-                                                       builder.getAccessChain().indexChain, 0, &bt, &firstArrIndex);
-    spv::Id remappedBuiltin = bt == spv::BuiltIn::Max ? 0 : builtInVariableIds[unsigned(bt)];
-    nodeTy->getQualifier().layoutDescriptorInnerBlock = false;
-    // Extra dimension is not needed when translate storage and type. Real loading type is based on orignal AST nodes.
-    builder.setAccessChainDescHeapInfo(TranslateStorageClass(*nodeTy), convertGlslangToSpvType(*nodeTy),
-          nodeTy->getQualifier().layoutDescriptorStride, rsrcOffsetIdx, remappedBuiltin, firstArrIndex);
+    // Descriptor heap indexing is represented separately from the normal access chain.
+    // Move the just-pushed heap index out of indexChain and into descHeapIndexChain.
+    if (node->getQualifier().layoutDescriptorHeap) {
+        if (builder.hasAccessChainIndex())
+            builder.moveAccessChainIndexToDescHeapIndexChain();
+    }
+
+    // Descriptor leaf nodes need the real resource type for later untyped loads.
+    // Block payload types need explicit caching because SpvBuilder intentionally
+    // does not deduplicate general OpTypeStruct declarations.
+    if (node->getQualifier().descriptorHeapDescriptorNode) {
+        glslang::TType nodeTy;
+        nodeTy.shallowCopy(node->getType());
+
+        const bool useLeftDescriptorType =
+            node->getLeft()->getType().isArray() &&
+            node->getLeft()->getQualifier().isUniformOrBuffer();
+
+        if (useLeftDescriptorType)
+            nodeTy.shallowCopy(node->getLeft()->getType());
+
+        if (nodeTy.isArray())
+            nodeTy.clearArraySizes();
+        nodeTy.getQualifier().layoutDescriptorHeap = false;
+
+        spv::Id descType = spv::NoResult;
+        if (nodeTy.isStruct()) {
+            const glslang::TTypeList* descStruct = nodeTy.getStruct();
+            auto cachedDescType = heapDescHeapBlockDescriptorTypes.find(descStruct);
+            if (cachedDescType == heapDescHeapBlockDescriptorTypes.end())
+                cachedDescType = heapDescHeapBlockDescriptorTypes.emplace(descStruct, convertGlslangToSpvType(nodeTy)).first;
+            descType = cachedDescType->second;
+        } else {
+            descType = convertGlslangToSpvType(nodeTy);
+        }
+
+        spv::StorageClass storageClass = TranslateStorageClass(nodeTy);
+        if (nodeTy.getBasicType() == glslang::EbtAccStruct || nodeTy.getBasicType() == glslang::EbtSampler)
+            storageClass = spv::StorageClass::UniformConstant;
+
+        builder.setAccessChainDescHeapDescriptorType(descType, storageClass, nodeTy.getQualifier().isReadOnly(),
+                                                     nodeTy.getQualifier().isWriteOnly());
+    }
 }
 
 bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::TIntermBinary* node)
 {
     builder.setDebugSourceLocation(node->getLoc().line, node->getLoc().getFilename());
-    if (node->getLeft()->getAsSymbolNode() != nullptr && node->getLeft()->getType().isStruct()) {
-        glslangTypeToIdMap[node->getLeft()->getType().getStruct()] = node->getLeft()->getAsSymbolNode()->getId();
-    }
-    if (node->getRight()->getAsSymbolNode() != nullptr && node->getRight()->getType().isStruct()) {
-        glslangTypeToIdMap[node->getRight()->getType().getStruct()] = node->getRight()->getAsSymbolNode()->getId();
-    }
 
     SpecConstantOpModeGuard spec_constant_op_mode_setter(&builder);
     if (node->getType().getQualifier().isSpecConstant())
@@ -2475,9 +2710,9 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
                 {
                     // This may be, e.g., an anonymous block-member selection, which generally need
                     // index remapping due to hidden members in anonymous blocks.
-                    long long glslangId = glslangTypeToIdMap[node->getLeft()->getType().getStruct()];
-                    if (memberRemapper.find(glslangId) != memberRemapper.end()) {
-                        std::vector<int>& remapper = memberRemapper[glslangId];
+                    const glslang::TTypeList* glslangMembers = node->getLeft()->getType().getStruct();
+                    if (memberRemapper.find(glslangMembers) != memberRemapper.end()) {
+                        std::vector<int>& remapper = memberRemapper[glslangMembers];
                         assert(remapper.size() > 0);
                         spvIndex = remapper[glslangIndex];
                     }
@@ -2493,7 +2728,7 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
                      node->getRight()->getType().contains64BitInt()) {
                     int64_t idx = node->getRight()->getType().contains64BitInt() ?
                                     node->getRight()->getAsConstantUnion()->getConstArray()[0].getI64Const() :
-                                    node->getRight()->getAsConstantUnion()->getConstArray()[0].getUConst();
+                                    (int64_t)node->getRight()->getAsConstantUnion()->getConstArray()[0].getUConst();
                     builder.accessChainPush(builder.makeInt64Constant(idx),
                             coherentFlags,
                             node->getLeft()->getType().getBufferReferenceAlignment());
@@ -2510,9 +2745,7 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
 
                 // EXT_descriptor_heap
                 // Record untyped descriptor heap access info.
-                if (node->getLeft()->getType().isBuiltIn() &&
-                    (node->getLeft()->getQualifier().builtIn == glslang::EbvResourceHeapEXT ||
-                     node->getLeft()->getQualifier().builtIn == glslang::EbvSamplerHeapEXT)) {
+                if (node->getQualifier().layoutDescriptorHeap) {
                     recordDescHeapAccessChainInfo(node);
                 }
             }
@@ -2575,9 +2808,7 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
 
             // EXT_descriptor_heap
             // Record untyped descriptor heap access info.
-            if (node->getLeft()->getType().isBuiltIn() &&
-                (node->getLeft()->getQualifier().builtIn == glslang::EbvResourceHeapEXT ||
-                 node->getLeft()->getQualifier().builtIn == glslang::EbvSamplerHeapEXT)) {
+            if (node->getQualifier().layoutDescriptorHeap) {
                 recordDescHeapAccessChainInfo(node);
             }
         }
@@ -2604,7 +2835,7 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
             // These may require short circuiting, but can sometimes be done as straight
             // binary operations.  The right operand must be short circuited if it has
             // side effects, and should probably be if it is complex.
-            if (isTrivial(node->getRight()->getAsTyped()))
+            if (node->getType().getQualifier().isSpecConstant() || isTrivial(node->getRight()->getAsTyped()))
                 break; // handle below as a normal binary operation
             // otherwise, we need to do dynamic short circuiting on the right operand
             spv::Id result = createShortCircuit(node->getOp(), *node->getLeft()->getAsTyped(),
@@ -2731,7 +2962,7 @@ std::pair<spv::Id, spv::Id> TGlslangToSpvTraverser::getForcedType(glslang::TBuil
 // For an object previously identified (see getForcedType() and forceType)
 // as needing type translations, do the translation needed for a load, turning
 // an L-value into in R-value.
-spv::Id TGlslangToSpvTraverser::translateForcedType(spv::Id object)
+spv::Id TGlslangToSpvTraverser::translateForcedType(spv::Id object, const glslang::TType& type)
 {
     const auto forceIt = forceType.find(object);
     if (forceIt == forceType.end())
@@ -2741,13 +2972,22 @@ spv::Id TGlslangToSpvTraverser::translateForcedType(spv::Id object)
     spv::Id objectTypeId = builder.getTypeId(object);
     assert(builder.isPointerType(objectTypeId));
     objectTypeId = builder.getContainedTypeId(objectTypeId);
+
+    // The load performed below needs to preserve the same Volatile/Coherent memory access
+    // that TGlslangToSpvTraverser::accessChainLoad() would apply
+    spv::Builder::AccessChain::CoherentFlags coherentFlags = TranslateCoherent(type);
+    spv::MemoryAccessMask accessMask =
+        spv::MemoryAccessMask(TranslateMemoryAccess(coherentFlags) & ~spv::MemoryAccessMask::MakePointerAvailableKHR);
+    spv::Scope memoryScope = TranslateMemoryScope(coherentFlags);
+
     if (builder.isVectorType(objectTypeId) &&
         builder.getScalarTypeWidth(builder.getContainedTypeId(objectTypeId)) == 32) {
         if (builder.getScalarTypeWidth(desiredTypeId) == 64) {
             // handle 32-bit v.xy* -> 64-bit
             builder.clearAccessChain();
             builder.setAccessChainLValue(object);
-            object = builder.accessChainLoad(spv::NoPrecision, spv::Decoration::Max, spv::Decoration::Max, objectTypeId);
+            object = builder.accessChainLoad(spv::NoPrecision, spv::Decoration::Max, spv::Decoration::Max, objectTypeId,
+                                             accessMask, memoryScope);
             std::vector<spv::Id> components;
             components.push_back(builder.createCompositeExtract(object, builder.getContainedTypeId(objectTypeId), 0));
             components.push_back(builder.createCompositeExtract(object, builder.getContainedTypeId(objectTypeId), 1));
@@ -2763,7 +3003,8 @@ spv::Id TGlslangToSpvTraverser::translateForcedType(spv::Id object)
             // and we insert a transpose after loading the original non-transposed builtins
             builder.clearAccessChain();
             builder.setAccessChainLValue(object);
-            object = builder.accessChainLoad(spv::NoPrecision, spv::Decoration::Max, spv::Decoration::Max, objectTypeId);
+            object = builder.accessChainLoad(spv::NoPrecision, spv::Decoration::Max, spv::Decoration::Max, objectTypeId,
+                                             accessMask, memoryScope);
             return builder.createUnaryOp(spv::Op::OpTranspose, desiredTypeId, object);
 
     } else  {
@@ -2819,7 +3060,11 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
                 spec_constant_op_mode_setter.turnOnSpecConstantOpMode();
                 length = builder.createCooperativeMatrixLengthNV(typeId);
             }
-        } else if (node->getOperand()->getType().isCoopVecOrLongVector()) {
+        } else if (node->getOperand()->getType().isCoopVecOrLongVector() &&
+                   !node->getOperand()->getType().isArray()) {
+            // Long/cooperative vectors support v.length() as a compile-time
+            // component count. For arrays of such vectors, .length() must use
+            // OpArrayLength and not the vector-component path.
             spv::Id typeId = convertGlslangToSpvType(node->getOperand()->getType());
             if (builder.isCooperativeVectorType(typeId)) {
                 length = builder.getCooperativeVectorNumComponents(typeId);
@@ -2969,16 +3214,10 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
 
     // it could be a conversion
     if (! result) {
+        bool sameUse = !node->getType().isCoopMatKHR() || !node->getOperand()->getAsTyped()->getType().isCoopMatKHR() ||
+                       node->getAsTyped()->getType().sameCoopMatUse(node->getOperand()->getAsTyped()->getType());
         result = createConversion(node->getOp(), decorations, resultType(), operand,
-            node->getType().getBasicType(), node->getOperand()->getBasicType());
-        if (result) {
-            if (node->getType().isCoopMatKHR() && node->getOperand()->getAsTyped()->getType().isCoopMatKHR() &&
-                !node->getAsTyped()->getType().sameCoopMatUse(node->getOperand()->getAsTyped()->getType())) {
-                // Conversions that change use need CapabilityCooperativeMatrixConversionsNV
-                builder.addCapability(spv::Capability::CooperativeMatrixConversionsNV);
-                builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
-            }
-        }
+            node->getType().getBasicType(), node->getOperand()->getBasicType(), sameUse);
     }
 
     // if not, then possibly an operation
@@ -2990,17 +3229,17 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
     if (!result) {
         if (node->getOp() == glslang::EOpSpirvInst) {
             const auto& spirvInst = node->getSpirvInstruction();
-            if (spirvInst.set == "") {
-                spv::IdImmediate idImmOp = {true, operand};
-                if (operandNode->getAsTyped()->getQualifier().isSpirvLiteral()) {
-                    // Translate the constant to a literal value
-                    std::vector<unsigned> literals;
-                    glslang::TVector<const glslang::TIntermConstantUnion*> constants;
-                    constants.push_back(operandNode->getAsConstantUnion());
-                    TranslateLiterals(constants, literals);
-                    idImmOp = {false, literals[0]};
-                }
+            spv::IdImmediate idImmOp = {true, operand};
+            if (operandNode->getAsTyped()->getQualifier().isSpirvLiteral()) {
+                // Translate the constant to a literal value
+                std::vector<unsigned> literals;
+                glslang::TVector<const glslang::TIntermConstantUnion*> constants;
+                constants.push_back(operandNode->getAsConstantUnion());
+                TranslateLiterals(constants, literals);
+                idImmOp = {false, literals[0]};
+            }
 
+            if (spirvInst.set == "") {
                 if (node->getBasicType() == glslang::EbtVoid)
                     builder.createNoResultOp(static_cast<spv::Op>(spirvInst.id), {idImmOp});
                 else
@@ -3008,7 +3247,7 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
             } else {
                 result = builder.createBuiltinCall(
                     resultType(), spirvInst.set == "GLSL.std.450" ? stdBuiltins : getExtBuiltins(spirvInst.set.c_str()),
-                    spirvInst.id, {operand});
+                    spirvInst.id, {idImmOp});
             }
 
             if (node->getBasicType() == glslang::EbtVoid)
@@ -3049,6 +3288,16 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
                 one = builder.makeFloatE5M2Constant(1.0F);
             else if (node->getBasicType() == glslang::EbtFloatE4M3)
                 one = builder.makeFloatE4M3Constant(1.0F);
+            else if (node->getBasicType() == glslang::EbtFloatE2M1)
+                one = builder.makeFloatE2M1Constant(1.0F);
+            else if (node->getBasicType() == glslang::EbtFloatE3M2)
+                one = builder.makeFloatE3M2Constant(1.0F);
+            else if (node->getBasicType() == glslang::EbtFloatE2M3)
+                one = builder.makeFloatE2M3Constant(1.0F);
+            else if (node->getBasicType() == glslang::EbtFloatUE8M0)
+                one = builder.makeFloatUE8M0Constant(1.0F);
+            else if (node->getBasicType() == glslang::EbtFloatMXINT8)
+                one = builder.makeFloatMXINT8Constant(1.0F);
             else if (node->getBasicType() == glslang::EbtInt8  || node->getBasicType() == glslang::EbtUint8)
                 one = builder.makeInt8Constant(1);
             else if (node->getBasicType() == glslang::EbtInt16 || node->getBasicType() == glslang::EbtUint16)
@@ -3071,8 +3320,7 @@ bool TGlslangToSpvTraverser::visitUnary(glslang::TVisit /* visit */, glslang::TI
 
             // The result of operation is always stored, but conditionally the
             // consumed result.  The consumed result is always an r-value.
-            builder.accessChainStore(result,
-                                     TranslateNonUniformDecoration(builder.getAccessChain().coherentFlags));
+            accessChainStore(node->getOperand()->getType(), result);
             builder.clearAccessChain();
             if (node->getOp() == glslang::EOpPreIncrement ||
                 node->getOp() == glslang::EOpPreDecrement)
@@ -3169,45 +3417,17 @@ void TGlslangToSpvTraverser::createAbortEXT(const glslang::TIntermSequence &glsl
 {
     bool isEmptyMsg =
         glslangOperands.empty() ||
-        strcmp(glslangOperands[0]->getAsConstantUnion()->getConstArray()[0].getSConst()->c_str(), "") == 0;
+        glslangOperands[0]->getAsConstantUnion()->getConstArray()[0].getSConst()->empty();
     // Add Capability and extensions.
     builder.addCapability(spv::Capability::AbortKHR);
     builder.addCapability(spv::Capability::ConstantDataKHR);
     builder.addExtension(spv::E_SPV_KHR_constant_data);
     builder.addExtension(spv::E_SPV_KHR_abort);
 
-    struct strInfo {
-        glslang::TString string;
-        int specifierIndex; // -1 if not a specifier.
-        strInfo(glslang::TString str, int spec) : string(str), specifierIndex(spec) {};
-    };
-
-    std::vector<strInfo> splitStr, tempSplitStr;
-    const uint32_t formatSpecifiersSize = 4;
-    const char* formatSpecifiers[formatSpecifiersSize] = {"%d", "%i", "%f", "%u"};
-    // 1. Split original message string with format specifiers.
+    // 1. Get the message string.
     const auto emptyMsg = glslang::TString("\0");
     const glslang::TString* msg =
         isEmptyMsg ? &emptyMsg : glslangOperands[0]->getAsConstantUnion()->getConstArray()[0].getSConst();
-    splitStr.push_back(strInfo(*msg, -1));
-    for (uint32_t i = 0; i < formatSpecifiersSize; i++) {
-        for (uint32_t j = 0; j < splitStr.size(); j++) {
-            auto str = splitStr[j].string;
-            int specifierIndex = splitStr[j].specifierIndex;
-            auto pos = str.find(formatSpecifiers[i]);
-            while (pos != std::string::npos) {
-                tempSplitStr.push_back(strInfo(str.substr(0, pos), specifierIndex));
-                tempSplitStr.push_back(strInfo(glslang::TString(formatSpecifiers[i]), i));
-                str = str.substr(pos + strlen(formatSpecifiers[i]));
-                pos = str.find(formatSpecifiers[i]);
-            }
-            if (!str.empty() || isEmptyMsg)
-                tempSplitStr.push_back(strInfo(str, specifierIndex));
-        }
-        splitStr.clear();
-        splitStr = tempSplitStr;
-        tempSplitStr.clear();
-    }
     // 2. Prepare to construct message struct variable, record members' types, data and offsets.
     std::vector<int> structMemberOffsets;
     std::vector<spv::Id> structMemberType;
@@ -3215,54 +3435,155 @@ void TGlslangToSpvTraverser::createAbortEXT(const glslang::TIntermSequence &glsl
     std::vector<spv::Id> structMemberData;
     structMemberOffsets.push_back(0);
     auto charType = builder.makeIntType(8);
-    for (auto elem : splitStr) {
-        // 2.1 get sub string's length (if specifier, be spec const).
-        //     If not an empty string, \0 is the final character.
-        unsigned int strElemLen = isEmptyMsg ? 1 : elem.string.size() + 1;
-        unsigned int paddingSize = (4 - strElemLen % 4) % 4;
-        strElemLen = strElemLen + paddingSize;
-        spv::Id constLen = builder.makeUintConstant(strElemLen);
-        spv::Op constDataOp = spv::Op::OpConstantDataKHR;
-        if (elem.specifierIndex >= 0) {
-            constLen = builder.makeUintConstant(strElemLen, true);
-            constDataOp = spv::Op::OpSpecConstantDataKHR;
-        }
-        // 2.2 get sub string's array type (if specifier, be spec const).
-        auto strElemArrType = builder.makeArrayType(charType, constLen, 1);
-        auto strElemLoadArrType = builder.makeArrayType(charType, constLen, 1);
-        // 2.3 add sub string constant data
-        auto strElemConstData = builder.createConstData(constDataOp, strElemArrType, {elem.string.c_str()});
-        // 2.4 add decoration for those sub string.
-        builder.addDecoration(strElemArrType, spv::Decoration::UTFEncodedKHR);
-        builder.addDecoration(strElemLoadArrType, spv::Decoration::UTFEncodedKHR);
-        // 2.5 Collect data and type for construct an internal message structure member.
-        structMemberType.push_back(strElemArrType);
-        structLoadMemberType.push_back(strElemLoadArrType);
-        structMemberOffsets.push_back(structMemberOffsets.back() + strElemLen);
-        structMemberData.push_back(strElemConstData);
-    }
-    structMemberOffsets.pop_back();
+    // 2.1 Get string's length.
+    //     If not an empty string, \0 is the final character used for padding.
+    unsigned int msgLen = isEmptyMsg ? glslang::TString::size_type(1) : msg->size() + 1;
+    unsigned int paddingSize = (4 - msgLen % 4) % 4;
+    msgLen = msgLen + paddingSize;
+    spv::Id constLen = builder.makeUintConstant(msgLen);
+    // 2.2 Get string's array types. The string needs one type per role: the constant data is
+    //     tightly packed, so its result type must not carry ArrayStride, while the message
+    //     struct member it feeds does need an explicit layout. One type cannot do both, so
+    //     make a tightly packed type for the constant and a laid out type for the member.
+    //     Asking makeArrayType for a stride is what keeps the laid out one a distinct type.
+    auto msgConstDataType = builder.makeArrayType(charType, constLen, 0);
+    auto msgArrType = builder.makeArrayType(charType, constLen, 1);
+    // 2.3 Add string constant data.
+    //     SPV_KHR_abort does not mandate a form for the message; it is emitted as plain
+    //     constant data. Its example uses a specialization constant so that an application
+    //     can swap a format modifier at specialization time, but that needs a SpecId the
+    //     shader author controls, so it is not something to apply automatically here.
+    auto msgConstData = builder.createConstData(spv::Op::OpConstantDataKHR, msgConstDataType, {msg->c_str()});
+    // 2.4 Add decorations for this string. Both types describe the same UTF encoded
+    //     characters, so both are marked as such; only the laid out one takes the stride.
+    builder.addDecoration(msgConstDataType, spv::Decoration::UTFEncodedKHR);
+    builder.addDecoration(msgArrType, spv::Decoration::UTFEncodedKHR);
+    // Array stride for char is 1 byte per element for explicit layout
+    builder.addDecoration(msgArrType, spv::Decoration::ArrayStride, 1);
+    // 2.5 Collect data and type for construct an internal message structure member.
+    //     The message value is built from the tightly packed type the constant already has;
+    //     the laid out type only appears in the message type operand of OpAbortKHR.
+    structMemberType.push_back(msgConstDataType);
+    structLoadMemberType.push_back(msgArrType);
+    structMemberOffsets.push_back(msgLen);
+    structMemberData.push_back(msgConstData);
     // 3. Add extra following arguments/variables' types in member structure.
+    //    Matrix members need their stride recorded so they can be explicitly laid out below;
+    //    0 means the member is not a matrix.
+    std::vector<int> structMemberMatrixStrides;
+    structMemberMatrixStrides.push_back(0);
+    // The message is always packed with scalar rules, so that a given argument list produces
+    // one layout regardless of how the rest of the shader is laid out. A consumer parsing the
+    // message then only ever has to know the one set of rules.
     for (unsigned int i = 1; i < glslangOperands.size(); i++) {
         spv::Builder::AccessChain save = builder.getAccessChain();
         builder.clearAccessChain();
-        auto width = GetNumBits(glslangOperands[i]->getAsTyped()->getBasicType());
-        structMemberOffsets.push_back(structMemberOffsets.back() + width / 8);
+        // Align this member's offset, then advance past it to get the (not yet aligned)
+        // offset of the next one.
+        const glslang::TType& argType = glslangOperands[i]->getAsTyped()->getType();
+        int memberSize = 0;
+        int matrixStride = 0;
+        int alignment =
+            glslangIntermediate->getMemberAlignment(argType, memberSize, matrixStride, glslang::ElpScalar, false);
+        glslang::RoundToPow2(structMemberOffsets.back(), alignment);
+        structMemberOffsets.push_back(structMemberOffsets.back() + memberSize);
+        // getMemberAlignment's stride is the array stride for an array argument, so ask for
+        // the matrix stride separately - an array of matrices needs the stride of one matrix.
+        structMemberMatrixStrides.push_back(
+            argType.isMatrix() ? getMatrixStride(argType, glslang::ElpScalar, glslang::ElmColumnMajor) : 0);
         glslangOperands[i]->traverse(this);
-        structMemberData.push_back(accessChainLoad(glslangOperands[i]->getAsTyped()->getType()));
-        spv::Id reservedOpType = builder.getTypeId(structMemberData.back());
-        structMemberType.push_back(reservedOpType);
-        structLoadMemberType.push_back(reservedOpType);
+        spv::Id memberValue = accessChainLoad(argType);
+        // A bool has no in-memory representation, so lay a bool member out as a 32-bit integer
+        if (argType.getBasicType() == glslang::EbtBool) {
+            spv::Id uintType = builder.makeUintType(32);
+            spv::Id one = builder.makeUintConstant(1);
+            spv::Id zero = builder.makeUintConstant(0);
+            if (argType.isVector()) {
+                uintType = builder.makeVectorType(uintType, argType.getVectorSize());
+                one = builder.smearScalar(spv::NoPrecision, one, uintType);
+                zero = builder.smearScalar(spv::NoPrecision, zero, uintType);
+            }
+            memberValue = builder.createTriOp(spv::Op::OpSelect, uintType, memberValue, one, zero);
+        }
+        structMemberData.push_back(memberValue);
+        // Collect both forms of the member's type. The value is built from the loaded types,
+        // and the message type operand describes the same members explicitly laid out. An
+        // aggregate argument carries layout inside itself - ArrayStride on an array, Offset
+        // and MatrixStride on the members of a nested struct - so only the laid out form has
+        // those. OpAbortKHR only requires the two to match logically, which disregards
+        // decorations, so the value never has to be converted to the laid out form.
+        structMemberType.push_back(builder.getTypeId(structMemberData.back()));
+        glslang::TQualifier memberQualifier = argType.getQualifier();
+        memberQualifier.layoutPacking = glslang::ElpScalar;
+        if (memberQualifier.layoutMatrix == glslang::ElmNone)
+            memberQualifier.layoutMatrix = glslang::ElmColumnMajor;
+        structLoadMemberType.push_back(
+            convertGlslangToSpvType(argType, glslang::ElpScalar, memberQualifier, false));
 
         builder.setAccessChain(save);
     }
+    structMemberOffsets.pop_back();
     // 4. Construct struct message variable, add abortExt instruction.
+    //    Two struct types: the value's own type, and the explicitly laid out type that tells a
+    //    consumer where each member sits. Only the latter carries the layout decorations.
+    auto structValueType = builder.makeStructType(structMemberType, {}, "abortMessageValueType");
     auto structLoadType = builder.makeStructType(structLoadMemberType, {}, "abortMessageLoadType");
-    for (unsigned int i = 0; i < structMemberOffsets.size(); i++)
+    for (unsigned int i = 0; i < structMemberOffsets.size(); i++) {
         builder.addMemberDecoration(structLoadType, i, spv::Decoration::Offset, structMemberOffsets[i]);
-    auto structType = builder.makeStructType(structMemberType, {}, "abortMessage");
-    auto messageVar = builder.createCompositeConstruct(structType, structMemberData);
+        // A matrix in an explicitly laid out struct must state its majorness and stride.
+        // The loaded value is always in GLSL's default column-major order.
+        if (structMemberMatrixStrides[i] != 0) {
+            builder.addMemberDecoration(structLoadType, i, spv::Decoration::ColMajor);
+            builder.addMemberDecoration(structLoadType, i, spv::Decoration::MatrixStride,
+                                        structMemberMatrixStrides[i]);
+        }
+    }
+    // The members of structValueType were taken from these values, so they match exactly and
+    // the builder's plain construct is enough - the traverser's overload, which would convert
+    // a mismatched member, has nothing to do here.
+    auto messageVar = builder.createCompositeConstruct(structValueType, structMemberData);
     builder.makeStatementTerminator(spv::Op::OpAbortKHR, {structLoadType, messageVar}, "post-abort");
+}
+
+spv::Id TGlslangToSpvTraverser::createCoopMatConversion(spv::Id destType, spv::Id operand, glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType, bool sameUse, bool transpose)
+{
+    spv::Id result;
+    if (isTypeInt(operandBasicType) && isTypeInt(resultBasicType) &&
+        isTypeUnsignedInt(operandBasicType) != isTypeUnsignedInt(resultBasicType) &&
+        GetNumBits(operandBasicType) != GetNumBits(resultBasicType)) {
+
+        // OpSConvert/OpUConvert + OpBitCast
+        operand = createIntWidthConversion(operand, 0, destType, resultBasicType, operandBasicType);
+        operandBasicType = resultBasicType;
+        if (transpose) {
+            builder.addDecoration(operand, spv::Decoration::CooperativeMatrixTransposeEXT);
+        }
+        return builder.createUnaryOp(spv::Op::OpBitcast, destType, operand);
+    }
+    if (isTypeFloat(operandBasicType) && isTypeFloat(resultBasicType) &&
+        operandBasicType != resultBasicType) {
+        result = builder.createUnaryOp(spv::Op::OpFConvert, destType, operand);
+    } else if (isTypeSignedInt(operandBasicType) && isTypeFloat(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpConvertSToF, destType, operand);
+    } else if (isTypeUnsignedInt(operandBasicType) && isTypeFloat(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpConvertUToF, destType, operand);
+    } else if (isTypeFloat(operandBasicType) && isTypeSignedInt(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpConvertFToS, destType, operand);
+    } else if (isTypeFloat(operandBasicType) && isTypeUnsignedInt(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpConvertFToU, destType, operand);
+    } else if (isTypeSignedInt(resultBasicType) && GetNumBits(operandBasicType) != GetNumBits(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpSConvert, destType, operand);
+    } else if (isTypeUnsignedInt(resultBasicType) && GetNumBits(operandBasicType) != GetNumBits(resultBasicType)) {
+        result = builder.createUnaryOp(spv::Op::OpUConvert, destType, operand);
+    } else if (!sameUse) {
+        result = builder.createUnaryOp(spv::Op::OpCooperativeMatrixConvertUseEXT, destType, operand);
+    } else {
+        result = builder.createUnaryOp(spv::Op::OpBitcast, destType, operand);
+    }
+    if (transpose) {
+        builder.addDecoration(result, spv::Decoration::CooperativeMatrixTransposeEXT);
+    }
+    return result;
 }
 
 bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TIntermAggregate* node)
@@ -3276,6 +3597,7 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
     std::vector<spv::Builder::AccessChain> complexLvalues;  // for holding swizzling l-values too complex for
                                                             // SPIR-V, for an out parameter
     std::vector<spv::Id> temporaryLvalues;                  // temporaries to pass, as proxies for complexLValues
+    std::vector<const glslang::TType*> complexLvalueTypes;
     spv::Builder::AccessChain tensorReadResultLValue = {};
     tensorReadResultLValue.base = spv::NoResult;            // deferred tensorReadARM out-arg store target
 
@@ -3515,6 +3837,26 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
     case glslang::EOpConstructFloatE4M3Vec2:
     case glslang::EOpConstructFloatE4M3Vec3:
     case glslang::EOpConstructFloatE4M3Vec4:
+    case glslang::EOpConstructFloatE2M1:
+    case glslang::EOpConstructFloatE2M1Vec2:
+    case glslang::EOpConstructFloatE2M1Vec3:
+    case glslang::EOpConstructFloatE2M1Vec4:
+    case glslang::EOpConstructFloatE3M2:
+    case glslang::EOpConstructFloatE3M2Vec2:
+    case glslang::EOpConstructFloatE3M2Vec3:
+    case glslang::EOpConstructFloatE3M2Vec4:
+    case glslang::EOpConstructFloatE2M3:
+    case glslang::EOpConstructFloatE2M3Vec2:
+    case glslang::EOpConstructFloatE2M3Vec3:
+    case glslang::EOpConstructFloatE2M3Vec4:
+    case glslang::EOpConstructFloatUE8M0:
+    case glslang::EOpConstructFloatUE8M0Vec2:
+    case glslang::EOpConstructFloatUE8M0Vec3:
+    case glslang::EOpConstructFloatUE8M0Vec4:
+    case glslang::EOpConstructFloatMXINT8:
+    case glslang::EOpConstructFloatMXINT8Vec2:
+    case glslang::EOpConstructFloatMXINT8Vec3:
+    case glslang::EOpConstructFloatMXINT8Vec4:
     case glslang::EOpConstructBool:
     case glslang::EOpConstructBVec2:
     case glslang::EOpConstructBVec3:
@@ -3574,9 +3916,9 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
             } else
                 constructed = builder.createOp(spv::Op::OpSampledImage, resultType(), arguments);
         } else if (node->getOp() == glslang::EOpConstructCooperativeMatrixKHR &&
-                   node->getType().isCoopMatKHR() && node->getSequence()[0]->getAsTyped()->getType().isCoopMatKHR()) {
-            builder.addCapability(spv::Capability::CooperativeMatrixConversionsNV);
-            builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+                   node->getType().isCoopMatKHR() && node->getSequence()[0]->getAsTyped()->getType().isCoopMatKHR() &&
+                   !node->getAsTyped()->getType().sameCoopMatUse(node->getSequence()[0]->getAsTyped()->getType())) {
+            enableCoopMatConversions();
             constructed = builder.createCooperativeMatrixConversion(resultType(), arguments[0]);
         } else if (node->getType().isCoopVecOrLongVector() &&
                    arguments.size() == 1 &&
@@ -3600,8 +3942,13 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                                           TranslateNoContractionDecoration(node->getType().getQualifier()),
                                           TranslateNonUniformDecoration(lvalueCoherentFlags) };
 
+            auto operand = node->getSequence()[1]->getAsTyped();
+
+            bool sameUse = !node->getType().isCoopMatKHR() || !operand->getType().isCoopMatKHR() ||
+                           node->getAsTyped()->getType().sameCoopMatUse(operand->getType());
+
             constructed = createConversion(node->getOp(), decorations, resultType(), arguments[1],
-                                           node->getType().getBasicType(), node->getSequence()[1]->getAsTyped()->getBasicType());
+                                           node->getType().getBasicType(), operand->getBasicType(), sameUse);
             builder.addDecoration(constructed, spv::Decoration::SaturatedToLargestFloat8NormalConversionEXT);
             builder.createStore(constructed, arguments[0]);
         }
@@ -3609,7 +3956,10 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
             constructed = builder.createConstructor(precision, arguments, resultType());
 
         if (node->getType().getQualifier().isNonUniform()) {
-            builder.addDecoration(constructed, spv::Decoration::NonUniformEXT);
+            auto& extensions = glslangIntermediate->getRequestedExtensions();
+            if (extensions.find("GL_EXT_descriptor_heap") == extensions.end()) {
+                builder.addDecoration(constructed, spv::Decoration::NonUniformEXT);
+            }
         }
 
         builder.clearAccessChain();
@@ -3653,6 +4003,8 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         if (!glslangOperands[0]->getAsTyped()->getType().isLongVector() &&
             glslangOperands[0]->getAsTyped()->getVectorSize() == 1)
             binOp = glslang::EOpMul;
+        else if (isTypeFloat(node->getType().getBasicType()))
+            binOp = glslang::EOpDot;
         break;
     }
     case glslang::EOpMod:
@@ -3664,6 +4016,8 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
     case glslang::EOpEmitVertex:
     case glslang::EOpEndPrimitive:
     case glslang::EOpBarrier:
+    case glslang::EOpControlBarrierArriveEXT:
+    case glslang::EOpControlBarrierWaitEXT:
     case glslang::EOpMemoryBarrier:
     case glslang::EOpMemoryBarrierAtomicCounter:
     case glslang::EOpMemoryBarrierBuffer:
@@ -3958,6 +4312,11 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         builder.addCapability(spv::Capability::RayTracingClusterAccelerationStructureNV);
         break;
 
+    case glslang::EOpCooperativeMatrixGetCoordinateEXT:
+        builder.addExtension(spv::E_SPV_EXT_cooperative_matrix_maintenance1);
+        builder.addCapability(spv::Capability::CooperativeMatrixGetCoordinateEXT);
+        break;
+
     case glslang::EOpDebugPrintf:
         noReturnValue = true;
         break;
@@ -4073,6 +4432,11 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         case glslang::EOpRayQueryGetIntersectionObjectRayOrigin:
         case glslang::EOpRayQueryGetIntersectionObjectToWorld:
         case glslang::EOpRayQueryGetIntersectionWorldToObject:
+        case glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
         case glslang::EOpRayQueryGetIntersectionClusterIdNV:
         case glslang::EOpRayQueryGetIntersectionSpherePositionNV:
         case glslang::EOpRayQueryGetIntersectionSphereRadiusNV:
@@ -4288,6 +4652,7 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                 // receive the result, and must later swizzle that into the original
                 // l-value.
                 complexLvalues.push_back(builder.getAccessChain());
+                complexLvalueTypes.push_back(&glslangOperands[arg]->getAsTyped()->getType());
                 temporaryLvalues.push_back(builder.createVariable(
                     spv::NoPrecision, spv::StorageClass::Function,
                     builder.accessChainGetInferredType(), "swizzleTemp"));
@@ -4324,6 +4689,11 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                  glslangOp == glslang::EOpRayQueryGetIntersectionObjectRayOrigin ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionObjectToWorld ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionWorldToObject ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionTriangleVertexPositionsEXT ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionClusterIdNV ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionSpherePositionNV ||
@@ -4354,6 +4724,10 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                  const int set = glslangOp == glslang::EOpExecuteCallableKHR ? 1 : 0;
                  const int location = glslangOperands[arg]->getAsConstantUnion()->getConstArray()[0].getUConst();
                  auto itNode = locationToSymbol[set].find(location);
+                 if (itNode == locationToSymbol[set].end()) {
+                     logger->missingFunctionality("ray tracing location with no matching payload/callable data declaration");
+                     break;
+                 }
                  visitSymbol(itNode->second);
                  spv::Id symId = getSymbolId(itNode->second);
                  operands.push_back(symId);
@@ -4367,6 +4741,10 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                  const int location = glslangOperands[arg]->getAsConstantUnion()->getConstArray()[0].getUConst();
                  const int set = 2;
                  auto itNode = locationToSymbol[set].find(location);
+                 if (itNode == locationToSymbol[set].end()) {
+                     logger->missingFunctionality("ray tracing location with no matching hit object attribute declaration");
+                     break;
+                 }
                  visitSymbol(itNode->second);
                  spv::Id symId = getSymbolId(itNode->second);
                  operands.push_back(symId);
@@ -4402,15 +4780,37 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         size_t tensorOpIdx = idImmOps.size();
         idImmOps.push_back(spv::IdImmediate(false, 0));
 
-        for (uint32_t i = 3; i < operands.size(); ++i) {
-            if (builder.isTensorView(operands[i])) {
-                addMask(idImmOps[tensorOpIdx].word, spv::TensorAddressingOperandsMask::TensorView);
-            } else {
-                // must be the decode func
-                addMask(idImmOps[tensorOpIdx].word, spv::TensorAddressingOperandsMask::DecodeFunc);
-                builder.addCapability(spv::Capability::CooperativeMatrixBlockLoadsNV);
-            }
-            idImmOps.push_back(spv::IdImmediate(true, operands[i])); // tensorView or decodeFunc
+        // Order in `operands` follows GLSL argument order:
+        //   [optional tensorView] [optional decodeFunc] [optional decodeVectorFunc]
+        // The emitted tensor-addressing operand order is the same (bit order:
+        // TensorView 0x1, DecodeFunc 0x2, DecodeVectorFunc 0x4), so we just
+        // bin operands by source position.
+        spv::Id viewId = 0;
+        spv::Id scalarFuncId = 0;
+        spv::Id vectorFuncId = 0;
+        uint32_t i = 3;
+        if (i < operands.size() && builder.isTensorView(operands[i]))
+            viewId = operands[i++];
+        if (i < operands.size())
+            scalarFuncId = operands[i++];
+        if (i < operands.size())
+            vectorFuncId = operands[i++];
+        assert(i == operands.size());
+
+        if (viewId != 0) {
+            addMask(idImmOps[tensorOpIdx].word, spv::TensorAddressingOperandsMask::TensorView);
+            idImmOps.push_back(spv::IdImmediate(true, viewId));
+        }
+        if (scalarFuncId != 0) {
+            addMask(idImmOps[tensorOpIdx].word, spv::TensorAddressingOperandsMask::DecodeFunc);
+            builder.addCapability(spv::Capability::CooperativeMatrixBlockLoadsNV);
+            idImmOps.push_back(spv::IdImmediate(true, scalarFuncId));
+        }
+        if (vectorFuncId != 0) {
+            addMask(idImmOps[tensorOpIdx].word, spv::TensorAddressingOperandsMask::DecodeVectorFunc);
+            builder.addCapability(spv::Capability::CooperativeMatrixDecodeVectorNV);
+            builder.addExtension(spv::E_SPV_NV_cooperative_matrix_decode_vector);
+            idImmOps.push_back(spv::IdImmediate(true, vectorFuncId));
         }
 
         // get the pointee type
@@ -4573,6 +4973,8 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         builder.createStore(result, operands[1]);
         result = 0;
     } else if (node->getOp() == glslang::EOpHitObjectGetIntersectionTriangleVertexPositionsEXT) {
+        builder.addExtension(spv::E_SPV_KHR_ray_tracing_position_fetch);
+        builder.addCapability(spv::Capability::RayTracingPositionFetchKHR);
         std::vector<spv::IdImmediate> idImmOps;
 
         idImmOps.push_back(spv::IdImmediate(true, operands[0])); // hitObject
@@ -4612,8 +5014,13 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
 
         result = builder.createOp(spv::Op::OpCooperativeMatrixMulAddKHR, resultType(), idImmOps);
     } else if (node->getOp() == glslang::EOpCooperativeMatrixReduceNV) {
-        builder.addCapability(spv::Capability::CooperativeMatrixReductionsNV);
-        builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+        if (glslangIntermediate->usingCoopMatMaint1()) {
+            builder.addCapability(spv::Capability::CooperativeMatrixReductionsEXT);
+            builder.addExtension(spv::E_SPV_EXT_cooperative_matrix_maintenance1);
+        } else {
+            builder.addCapability(spv::Capability::CooperativeMatrixReductionsNV);
+            builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+        }
 
         spv::Op opcode = spv::Op::OpCooperativeMatrixReduceNV;
         unsigned mask = glslangOperands[2]->getAsConstantUnion()->getConstArray()[0].getUConst();
@@ -4626,8 +5033,13 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         builder.createStore(result, operands[0]);
         result = 0;
     } else if (node->getOp() == glslang::EOpCooperativeMatrixPerElementOpNV) {
-        builder.addCapability(spv::Capability::CooperativeMatrixPerElementOperationsNV);
-        builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+        if (glslangIntermediate->usingCoopMatMaint1()) {
+            builder.addCapability(spv::Capability::CooperativeMatrixPerElementOperationsEXT);
+            builder.addExtension(spv::E_SPV_EXT_cooperative_matrix_maintenance1);
+        } else {
+            builder.addCapability(spv::Capability::CooperativeMatrixPerElementOperationsNV);
+            builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+        }
 
         spv::Id typeId = builder.getContainedTypeId(builder.getTypeId(operands[0]));
         assert(builder.isCooperativeMatrixType(typeId));
@@ -4637,14 +5049,20 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         builder.createStore(result, operands[0]);
         result = 0;
     } else if (node->getOp() == glslang::EOpCooperativeMatrixTransposeNV) {
-
-        builder.addCapability(spv::Capability::CooperativeMatrixConversionsNV);
-        builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+        enableCoopMatConversions();
 
         spv::Id typeId = builder.getContainedTypeId(builder.getTypeId(operands[0]));
         assert(builder.isCooperativeMatrixType(typeId));
 
-        result = builder.createUnaryOp(spv::Op::OpCooperativeMatrixTransposeNV, typeId, operands[1]);
+        if (glslangIntermediate->usingCoopMatMaint1()) {
+            auto resultBasicType = glslangOperands[0]->getAsTyped()->getBasicType();
+            auto operandBasicType = glslangOperands[1]->getAsTyped()->getBasicType();
+            bool sameUse = glslangOperands[0]->getAsTyped()->getType().sameCoopMatUse(glslangOperands[1]->getAsTyped()->getType());
+
+            result = createCoopMatConversion(typeId, operands[1], resultBasicType, operandBasicType, sameUse, true);
+        } else {
+            result = builder.createUnaryOp(spv::Op::OpCooperativeMatrixTransposeNV, typeId, operands[1]);
+        }
         // store the result to the pointer
         builder.createStore(result, operands[0]);
         result = 0;
@@ -4826,20 +5244,20 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
             lvalueCoherentFlags, node->getType());
     } else if (node->getOp() == glslang::EOpSpirvInst) {
         const auto& spirvInst = node->getSpirvInstruction();
-        if (spirvInst.set == "") {
-            std::vector<spv::IdImmediate> idImmOps;
-            for (unsigned int i = 0; i < glslangOperands.size(); ++i) {
-                if (glslangOperands[i]->getAsTyped()->getQualifier().isSpirvLiteral()) {
-                    // Translate the constant to a literal value
-                    std::vector<unsigned> literals;
-                    glslang::TVector<const glslang::TIntermConstantUnion*> constants;
-                    constants.push_back(glslangOperands[i]->getAsConstantUnion());
-                    TranslateLiterals(constants, literals);
-                    idImmOps.push_back({false, literals[0]});
-                } else
-                    idImmOps.push_back({true, operands[i]});
-            }
+        std::vector<spv::IdImmediate> idImmOps;
+        for (unsigned int i = 0; i < glslangOperands.size(); ++i) {
+            if (glslangOperands[i]->getAsTyped()->getQualifier().isSpirvLiteral()) {
+                // Translate the constant to a literal value
+                std::vector<unsigned> literals;
+                glslang::TVector<const glslang::TIntermConstantUnion*> constants;
+                constants.push_back(glslangOperands[i]->getAsConstantUnion());
+                TranslateLiterals(constants, literals);
+                idImmOps.push_back({false, literals[0]});
+            } else
+                idImmOps.push_back({true, operands[i]});
+        }
 
+        if (spirvInst.set == "") {
             if (node->getBasicType() == glslang::EbtVoid)
                 builder.createNoResultOp(static_cast<spv::Op>(spirvInst.id), idImmOps);
             else
@@ -4847,7 +5265,7 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         } else {
             result = builder.createBuiltinCall(
                 resultType(), spirvInst.set == "GLSL.std.450" ? stdBuiltins : getExtBuiltins(spirvInst.set.c_str()),
-                spirvInst.id, operands);
+                spirvInst.id, idImmOps);
         }
         noReturnValue = node->getBasicType() == glslang::EbtVoid;
     } else if (node->getOp() == glslang::EOpDebugPrintf) {
@@ -4883,8 +5301,7 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
 
         for (unsigned int i = 0; i < temporaryLvalues.size(); ++i) {
             builder.setAccessChain(complexLvalues[i]);
-            builder.accessChainStore(builder.createLoad(temporaryLvalues[i], spv::NoPrecision),
-                TranslateNonUniformDecoration(complexLvalues[i].coherentFlags));
+            accessChainStore(*complexLvalueTypes[i], builder.createLoad(temporaryLvalues[i], spv::NoPrecision));
         }
     }
 
@@ -5243,8 +5660,12 @@ bool TGlslangToSpvTraverser::visitBranch(glslang::TVisit /* visit */, glslang::T
     switch (node->getFlowOp()) {
     case glslang::EOpKill:
         if (glslangIntermediate->getSpv().spv >= glslang::EShTargetSpv_1_6) {
-            builder.addCapability(spv::Capability::DemoteToHelperInvocation);
-            builder.createNoResultOp(spv::Op::OpDemoteToHelperInvocationEXT);
+            if (glslangIntermediate->getDiscardIsTerminate() && glslangIntermediate->getSource() == glslang::EShSourceGlsl) {
+                builder.makeStatementTerminator(spv::Op::OpTerminateInvocation, "post-terminate-invocation");
+            } else {
+                builder.addCapability(spv::Capability::DemoteToHelperInvocation);
+                builder.createNoResultOp(spv::Op::OpDemoteToHelperInvocationEXT);
+            }
         } else {
             builder.makeStatementTerminator(spv::Op::OpKill, "post-discard");
         }
@@ -5493,6 +5914,156 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
     return convertGlslangToSpvType(type, getExplicitLayout(type), type.getQualifier(), false, forwardReferenceOnly);
 }
 
+// Describe source types without creating functional SPIR-V types. In particular,
+// an unused heap declaration must not introduce storage or arithmetic capabilities
+// just because its source type is retained in non-semantic debug information.
+spv::Id TGlslangToSpvTraverser::convertGlslangToDebugType(const glslang::TType& type, bool forwardReferenceOnly)
+{
+    if (type.isArray()) {
+        glslang::TType elementType;
+        elementType.shallowCopy(type);
+        elementType.clearArraySizes();
+        spv::Id result = convertGlslangToDebugType(elementType, forwardReferenceOnly);
+        // A runtime array has a zero component count in debug info, but must not
+        // be represented by a zero-length OpTypeArray. Only the outer dimension
+        // can be implicitly sized; retain explicit sizes of the inner dimensions.
+        const auto savedAccessChain = builder.getAccessChain();
+        const auto& arraySizes = *type.getArraySizes();
+        for (int dim = arraySizes.getNumDims() - 1; dim >= 0; --dim) {
+            spv::Id size = dim == 0 && type.isImplicitlySizedArray()
+                ? builder.makeUintConstant(0) : makeArraySizeId(arraySizes, dim, true);
+            result = builder.makeSequentialDebugType(result, size, spv::NonSemanticShaderDebugInfoDebugTypeArray);
+        }
+        builder.setAccessChain(savedAccessChain);
+        return result;
+    }
+
+    if (type.isStruct()) {
+        const auto* members = type.getStruct();
+        if (members == nullptr)
+            return builder.makeOpaqueDebugType(type.getTypeName().c_str());
+        const auto* sourceMembers = glslangIntermediate->getStructSource(members);
+        const auto found = debugStructMap.find(sourceMembers);
+        if (found != debugStructMap.end())
+            return found->second;
+
+        std::vector<spv::Id> memberTypes;
+        std::vector<spv::StructMemberDebugInfo> memberDebugInfo;
+        std::vector<const glslang::TType*> deferredPointers;
+        for (const auto& member : *members) {
+            if (member.type->hiddenMember() || filterMember(*member.type))
+                continue;
+            if (member.type->isReference() &&
+                debugForwardPointers.find(glslangIntermediate->getStructSource(
+                    member.type->getReferentType()->getStruct())) == debugForwardPointers.end())
+                deferredPointers.push_back(member.type);
+            memberTypes.push_back(convertGlslangToDebugType(*member.type, member.type->isReference()));
+            spv::StructMemberDebugInfo info{};
+            info.name = member.type->getFieldName();
+            info.line = member.loc.line;
+            info.column = member.loc.column;
+            memberDebugInfo.push_back(info);
+        }
+        spv::Id result = builder.makeCompositeDebugType(memberTypes, memberDebugInfo, type.getTypeName().c_str(),
+                                                        spv::NonSemanticShaderDebugInfoStructure);
+        debugStructMap[sourceMembers] = result;
+        // Resolve recursive buffer references after recording the containing type.
+        for (const auto* reference : deferredPointers)
+            convertGlslangToDebugType(*reference);
+        return result;
+    }
+
+    if (type.isReference()) {
+        const auto* referent = type.getReferentType();
+        const auto* sourceMembers = glslangIntermediate->getStructSource(referent->getStruct());
+        auto found = debugForwardPointers.find(sourceMembers);
+        if (found == debugForwardPointers.end()) {
+            const auto composite = debugStructMap.find(sourceMembers);
+            const spv::Id pointee = composite == debugStructMap.end() ? spv::NoType : composite->second;
+            spv::Id pointer = builder.makeForwardPointerDebugType(spv::StorageClass::PhysicalStorageBufferEXT,
+                                                                  pointee);
+            found = debugForwardPointers.emplace(sourceMembers, pointer).first;
+        }
+        spv::Id pointer = found->second;
+        if (!forwardReferenceOnly)
+            builder.setDebugPointerPointee(pointer, convertGlslangToDebugType(*referent));
+        return pointer;
+    }
+
+    if (type.isTensorARM())
+        return builder.makeOpaqueDebugType("tensorARM");
+    if (type.isCoopMatNV())
+        return builder.makeOpaqueDebugType("coopmatNV");
+
+    spv::Id result;
+    switch (type.getBasicType()) {
+    case glslang::EbtBool:   result = builder.makeBoolDebugType(32); break;
+    case glslang::EbtInt8:   result = builder.makeIntegerDebugType(8, true); break;
+    case glslang::EbtUint8:  result = builder.makeIntegerDebugType(8, false); break;
+    case glslang::EbtInt16:  result = builder.makeIntegerDebugType(16, true); break;
+    case glslang::EbtUint16: result = builder.makeIntegerDebugType(16, false); break;
+    case glslang::EbtInt:    result = builder.makeIntegerDebugType(32, true); break;
+    case glslang::EbtUint:
+    case glslang::EbtAtomicUint:
+        result = builder.makeIntegerDebugType(32, false);
+        break;
+    case glslang::EbtInt64:   result = builder.makeIntegerDebugType(64, true); break;
+    case glslang::EbtUint64:  result = builder.makeIntegerDebugType(64, false); break;
+    case glslang::EbtFloat16: result = builder.makeFloatDebugType(16); break;
+    case glslang::EbtFloat:   result = builder.makeFloatDebugType(32); break;
+    case glslang::EbtDouble:  result = builder.makeFloatDebugType(64); break;
+    case glslang::EbtBFloat16:
+        result = builder.makeFloatDebugType(16, builder.makeUintConstant((unsigned)spv::FPEncoding::BFloat16KHR));
+        break;
+    case glslang::EbtFloatE5M2:
+        result = builder.makeFloatDebugType(8, builder.makeUintConstant((unsigned)spv::FPEncoding::Float8E5M2EXT));
+        break;
+    case glslang::EbtFloatE4M3:
+        result = builder.makeFloatDebugType(8, builder.makeUintConstant((unsigned)spv::FPEncoding::Float8E4M3EXT));
+        break;
+    case glslang::EbtFloatE2M1:
+        result = builder.makeFloatDebugType(4, builder.makeUintConstant((unsigned)spv::FPEncoding::Float4E2M1EXT));
+        break;
+    case glslang::EbtFloatE3M2:
+        result = builder.makeFloatDebugType(6, builder.makeUintConstant((unsigned)spv::FPEncoding::Float6E3M2EXT));
+        break;
+    case glslang::EbtFloatE2M3:
+        result = builder.makeFloatDebugType(6, builder.makeUintConstant((unsigned)spv::FPEncoding::Float6E2M3EXT));
+        break;
+    case glslang::EbtFloatUE8M0:
+        result = builder.makeFloatDebugType(8, builder.makeUintConstant((unsigned)spv::FPEncoding::Float8UnsignedE8M0EXT));
+        break;
+    case glslang::EbtFloatMXINT8:
+        result = builder.makeFloatDebugType(8, builder.makeUintConstant((unsigned)spv::FPEncoding::MXInt8EXT));
+        break;
+    case glslang::EbtAccStruct:
+        // Match the name used by Builder::makeAccelerationStructureType.
+        return builder.makeOpaqueDebugType("accelerationStructure");
+    default:
+        return builder.makeOpaqueDebugType(type.getBasicTypeString().c_str());
+    }
+
+    if (type.isMatrix()) {
+        spv::Id column = builder.makeSequentialDebugType(result, builder.makeUintConstant(type.getMatrixRows()),
+                                                        spv::NonSemanticShaderDebugInfoDebugTypeVector);
+        return builder.makeMatrixDebugType(column, type.getMatrixCols());
+    }
+    if (type.isVector())
+        return builder.makeSequentialDebugType(result, builder.makeUintConstant(type.getVectorSize()),
+                                               spv::NonSemanticShaderDebugInfoDebugTypeVector);
+    if (type.isCoopVecOrLongVector())
+        return builder.makeVectorIdDebugType(result, makeArraySizeId(*type.getTypeParameters()->arraySizes, 0));
+    if (type.isCoopMatKHR()) {
+        const auto& parameters = *type.getTypeParameters()->arraySizes;
+        spv::Id scope = makeArraySizeId(parameters, 0);
+        spv::Id rows = makeArraySizeId(parameters, 1);
+        spv::Id cols = makeArraySizeId(parameters, 2);
+        spv::Id use = makeArraySizeId(parameters, 3, true);
+        return builder.makeCooperativeMatrixDebugTypeKHR(result, scope, rows, cols, use);
+    }
+    return result;
+}
+
 spv::LinkageType TGlslangToSpvTraverser::convertGlslangLinkageToSpv(glslang::TLinkType linkType)
 {
     switch (linkType) {
@@ -5548,6 +6119,21 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         break;
     case glslang::EbtFloatE4M3:
         spvType = builder.makeFloatE4M3Type();
+        break;
+    case glslang::EbtFloatE2M1:
+        spvType = builder.makeFloatE2M1Type();
+        break;
+    case glslang::EbtFloatE3M2:
+        spvType = builder.makeFloatE3M2Type();
+        break;
+    case glslang::EbtFloatE2M3:
+        spvType = builder.makeFloatE2M3Type();
+        break;
+    case glslang::EbtFloatUE8M0:
+        spvType = builder.makeFloatUE8M0Type();
+        break;
+    case glslang::EbtFloatMXINT8:
+        spvType = builder.makeFloatMXINT8Type();
         break;
     case glslang::EbtInt8:
         spvType = builder.makeIntType(8);
@@ -5608,7 +6194,17 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
             // Make the forward pointer, then recurse to convert the structure type, then
             // patch up the forward pointer with a real pointer type.
             if (forwardPointers.find(type.getReferentType()) == forwardPointers.end()) {
-                spv::Id forwardId = builder.makeForwardPointer(spv::StorageClass::PhysicalStorageBufferEXT);
+                spv::Id debugType = spv::NoType;
+                if (options.emitNonSemanticShaderDebugInfo &&
+                    glslangIntermediate->getSource() == glslang::EShSourceGlsl) {
+                    // Array wrapping happens below, after the element pointer is resolved.
+                    // Its debug type must also describe only that pointer.
+                    glslang::TType referenceType;
+                    referenceType.shallowCopy(type);
+                    referenceType.clearArraySizes();
+                    debugType = convertGlslangToDebugType(referenceType, true);
+                }
+                spv::Id forwardId = builder.makeForwardPointer(spv::StorageClass::PhysicalStorageBufferEXT, debugType);
                 forwardPointers[type.getReferentType()] = forwardId;
             }
             spvType = forwardPointers[type.getReferentType()];
@@ -5676,8 +6272,7 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         {
             // If it's an inner declared heap buffer or uniform block, using OpTypeBufferEXT
             // to convert it to an untyped type.
-            if (type.getQualifier().isUniformOrBuffer() &&
-                type.getQualifier().layoutDescriptorHeap && type.getQualifier().layoutDescriptorInnerBlock) {
+            if (type.getQualifier().layoutDescriptorHeap && type.getQualifier().descriptorHeapDescriptorNode) {
                 spvType = builder.makeUntypedPointer(TranslateStorageClass(type), true);
                 break;
             }
@@ -5694,7 +6289,7 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
 
             // else, we haven't seen it...
             if (type.getBasicType() == glslang::EbtBlock)
-                memberRemapper[glslangTypeToIdMap[glslangMembers]].resize(glslangMembers->size());
+                memberRemapper[glslangMembers].resize(glslangMembers->size());
             spvType = convertGlslangStructToSpvType(type, glslangMembers, explicitLayout, qualifier);
         }
         break;
@@ -5785,11 +6380,10 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         builder.addCapability(spv::Capability::TensorAddressingNV);
         builder.addExtension(spv::E_SPV_NV_tensor_addressing);
 
-        std::vector<spv::IdImmediate> operands;
-        for (uint32_t i = 0; i < 2; ++i) {
-            operands.push_back({true, makeArraySizeId(*type.getTypeParameters()->arraySizes, i, true)});
-        }
-        spvType = builder.makeGenericType(spv::Op::OpTypeTensorLayoutNV, operands);
+        const auto& parameters = *type.getTypeParameters()->arraySizes;
+        const spv::Id dim = makeArraySizeId(parameters, 0, true);
+        const spv::Id clampMode = makeArraySizeId(parameters, 1, true);
+        spvType = builder.makeTensorLayoutNVType(dim, clampMode);
         break;
     }
     case glslang::EbtTensorViewNV:
@@ -5797,13 +6391,17 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         builder.addCapability(spv::Capability::TensorAddressingNV);
         builder.addExtension(spv::E_SPV_NV_tensor_addressing);
 
-        uint32_t dim = type.getTypeParameters()->arraySizes->getDimSize(0);
-        assert(dim >= 1 && dim <= 5);
-        std::vector<spv::IdImmediate> operands;
-        for (uint32_t i = 0; i < dim + 2; ++i) {
-            operands.push_back({true, makeArraySizeId(*type.getTypeParameters()->arraySizes, i, true, i==1)});
+        const auto& parameters = *type.getTypeParameters()->arraySizes;
+        const uint32_t rank = parameters.getDimSize(0);
+        assert(rank >= 1 && rank <= 5);
+        const spv::Id dim = makeArraySizeId(parameters, 0, true);
+        const spv::Id hasDimensions = makeArraySizeId(parameters, 1, true, true);
+        std::vector<spv::Id> permutation;
+        permutation.reserve(rank);
+        for (uint32_t i = 0; i < rank; ++i) {
+            permutation.push_back(makeArraySizeId(parameters, i + 2, true));
         }
-        spvType = builder.makeGenericType(spv::Op::OpTypeTensorViewNV, operands);
+        spvType = builder.makeTensorViewNVType(dim, hasDimensions, permutation);
         break;
     }
     default:
@@ -5900,7 +6498,7 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
     }
 
     if (type.isLongVector()) {
-        // SPIR-V LongVectorEXT not needed when component count is literal 2–4.
+        // SPIR-V LongVectorEXT not needed when component count is literal 2-4.
         const bool needLongVectorCap = type.hasSpecConstantVectorComponents() ||
             (type.getTypeParameters()->arraySizes->getDimSize(0) < 2 ||
              type.getTypeParameters()->arraySizes->getDimSize(0) > 4);
@@ -5924,58 +6522,72 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
     }
 
     if (type.isArray()) {
-        int stride = 0;  // keep this 0 unless doing an explicit layout; 0 will mean no decoration, no stride
+        if (type.getQualifier().layoutDescriptorHeap && containsDescHeapDescriptorType(type)) {
+            std::vector<spv::Id> arrayStrides = descHeapLayout.getOrCreateArrayStrides(type);
+            assert((int)arrayStrides.size() == type.getArraySizes()->getNumDims());
+            int strideIndex = 0;
 
-        // Do all but the outer dimension
-        if (type.getArraySizes()->getNumDims() > 1) {
-            // We need to decorate array strides for types needing explicit layout, except blocks.
-            if (explicitLayout != glslang::ElpNone && type.getBasicType() != glslang::EbtBlock) {
-                // Use a dummy glslang type for querying internal strides of
-                // arrays of arrays, but using just a one-dimensional array.
-                glslang::TType simpleArrayType(type, 0); // deference type of the array
-                while (simpleArrayType.getArraySizes()->getNumDims() > 1)
-                    simpleArrayType.getArraySizes()->dereference();
-
-                // Will compute the higher-order strides here, rather than making a whole
-                // pile of types and doing repetitive recursion on their contents.
-                stride = getArrayStride(simpleArrayType, explicitLayout, qualifier.layoutMatrix);
-            }
-
-            // make the arrays
             for (int dim = type.getArraySizes()->getNumDims() - 1; dim > 0; --dim) {
-                spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), dim), stride);
-                if (stride > 0)
-                    builder.addDecoration(spvType, spv::Decoration::ArrayStride, stride);
-                stride *= type.getArraySizes()->getDimSize(dim);
+                spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), dim), 1);
+                builder.addDecorationId(spvType, spv::Decoration::ArrayStrideIdEXT, arrayStrides[strideIndex++]);
             }
+
+            if (type.isSizedArray() && !type.isImplicitlySizedArray())
+                spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), 0), 1);
+            else
+                spvType = builder.makeRuntimeArray(spvType);
+            builder.addDecorationId(spvType, spv::Decoration::ArrayStrideIdEXT, arrayStrides[strideIndex]);
         } else {
-            // single-dimensional array, and don't yet have stride
+            glslang::TLayoutPacking arrayLayout = type.getQualifier().layoutDescriptorHeap ? glslang::ElpScalar : explicitLayout;
+            int stride = 0;  // keep this 0 unless doing an explicit layout; 0 will mean no decoration, no stride
 
-            // We need to decorate array strides for types needing explicit layout, except blocks.
-            if (explicitLayout != glslang::ElpNone && type.getBasicType() != glslang::EbtBlock)
-                stride = getArrayStride(type, explicitLayout, qualifier.layoutMatrix);
-        }
+            // Do all but the outer dimension
+            if (type.getArraySizes()->getNumDims() > 1) {
+                // We need to decorate array strides for types needing explicit layout, except blocks.
+                if (arrayLayout != glslang::ElpNone && type.getBasicType() != glslang::EbtBlock) {
+                    // Use a dummy glslang type for querying internal strides of
+                    // arrays of arrays, but using just a one-dimensional array.
+                    glslang::TType simpleArrayType(type, 0); // deference type of the array
+                    while (simpleArrayType.getArraySizes()->getNumDims() > 1)
+                        simpleArrayType.getArraySizes()->dereference();
 
-        if (type.getQualifier().storage == glslang::EvqResourceHeap ||
-            type.getQualifier().storage == glslang::EvqSamplerHeap) {
-            auto structSize = heapStructureTypeSize[spvType];
-            spvType = builder.makeRuntimeArray(spvType);
-            builder.addDecorationId(spvType, spv::Decoration::ArrayStrideIdEXT, structSize);
-        }
-        // Do the outer dimension, which might not be known for a runtime-sized array.
-        // (Unsized arrays that survive through linking will be runtime-sized arrays)
-        else if (type.isSizedArray())
-            spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), 0), stride);
-        else {
-            // If we see an runtime array in a buffer_reference, it is not a descriptor
-            if (!lastBufferBlockMember && type.getBasicType() != glslang::EbtReference) {
-                builder.addIncorporatedExtension("SPV_EXT_descriptor_indexing", spv::Spv_1_5);
-                builder.addCapability(spv::Capability::RuntimeDescriptorArrayEXT);
+                    // Will compute the higher-order strides here, rather than making a whole
+                    // pile of types and doing repetitive recursion on their contents.
+                    stride = getArrayStride(simpleArrayType, arrayLayout, qualifier.layoutMatrix);
+                }
+
+                // make the arrays
+                for (int dim = type.getArraySizes()->getNumDims() - 1; dim > 0; --dim) {
+                    spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), dim), stride);
+                    if (stride > 0)
+                        builder.addDecoration(spvType, spv::Decoration::ArrayStride, stride);
+                    stride *= type.getArraySizes()->getDimSize(dim);
+                }
+            } else {
+                // single-dimensional array, and don't yet have stride
+                // We need to decorate array strides for types needing explicit layout, except blocks.
+                if (arrayLayout != glslang::ElpNone && type.getBasicType() != glslang::EbtBlock)
+                    stride = getArrayStride(type, arrayLayout, qualifier.layoutMatrix);
             }
-            spvType = builder.makeRuntimeArray(spvType);
+
+            // Do the outer dimension, which might not be known for a runtime-sized array.
+            // (Unsized arrays that survive through linking will be runtime-sized arrays)
+            const bool useRuntimeDescHeapArray =
+                type.getQualifier().layoutDescriptorHeap && type.isImplicitlySizedArray();
+            if (type.isSizedArray() && !useRuntimeDescHeapArray)
+                spvType = builder.makeArrayType(spvType, makeArraySizeId(*type.getArraySizes(), 0), stride);
+            else {
+                // If we see an runtime array in a buffer_reference, it is not a descriptor
+                if (!lastBufferBlockMember && type.getBasicType() != glslang::EbtReference &&
+                    !type.getQualifier().layoutDescriptorHeap) {
+                    builder.addIncorporatedExtension("SPV_EXT_descriptor_indexing", spv::Spv_1_5);
+                    builder.addCapability(spv::Capability::RuntimeDescriptorArrayEXT);
+                }
+                spvType = builder.makeRuntimeArray(spvType);
+            }
+            if (stride > 0)
+                builder.addDecoration(spvType, spv::Decoration::ArrayStride, stride);
         }
-        if (stride > 0)
-            builder.addDecoration(spvType, spv::Decoration::ArrayStride, stride);
     }
 
     return spvType;
@@ -6061,7 +6673,8 @@ bool TGlslangToSpvTraverser::filterMember(const glslang::TType& member)
     }
 
     if (glslangIntermediate->getStage() != EShLangMesh) {
-        if (member.getFieldName() == "gl_ViewportMask" &&
+        if ((member.getFieldName() == "gl_ViewportMask" || member.getFieldName() == "gl_ViewportIndex" ||
+             member.getFieldName() == "gl_Layer") &&
             extensions.find("GL_NV_viewport_array2") == extensions.end())
             return true;
         if (member.getFieldName() == "gl_PositionPerViewNV" &&
@@ -6070,6 +6683,17 @@ bool TGlslangToSpvTraverser::filterMember(const glslang::TType& member)
         if (member.getFieldName() == "gl_ViewportMaskPerViewNV" &&
             extensions.find("GL_NVX_multiview_per_view_attributes") == extensions.end())
             return true;
+        // The front end hides these where it owns a copy of the block. One it never had to
+        // copy up, like the sized tessellation gl_in, still has the shared type.
+        if (member.getFieldName() == "gl_ClipDistance" || member.getFieldName() == "gl_CullDistance") {
+            if (glslangIntermediate->getProfile() == EEsProfile &&
+                extensions.find("GL_EXT_clip_cull_distance") == extensions.end())
+                return true;
+            if (member.getFieldName() == "gl_CullDistance" &&
+                glslangIntermediate->getProfile() != EEsProfile && glslangIntermediate->getVersion() < 450 &&
+                extensions.find("GL_ARB_cull_distance") == extensions.end())
+                return true;
+        }
     }
 
     return false;
@@ -6094,15 +6718,15 @@ spv::Id TGlslangToSpvTraverser::convertGlslangStructToSpvType(const glslang::TTy
         if (glslangMember.type->hiddenMember()) {
             ++memberDelta;
             if (type.getBasicType() == glslang::EbtBlock)
-                memberRemapper[glslangTypeToIdMap[glslangMembers]][i] = -1;
+                memberRemapper[glslangMembers][i] = -1;
         } else {
             if (type.getBasicType() == glslang::EbtBlock) {
                 if (filterMember(*glslangMember.type)) {
                     memberDelta++;
-                    memberRemapper[glslangTypeToIdMap[glslangMembers]][i] = -1;
+                    memberRemapper[glslangMembers][i] = -1;
                     continue;
                 }
-                memberRemapper[glslangTypeToIdMap[glslangMembers]][i] = i - memberDelta;
+                memberRemapper[glslangMembers][i] = i - memberDelta;
             }
             // modify just this child's view of the qualifier
             glslang::TQualifier memberQualifier = glslangMember.type->getQualifier();
@@ -6150,19 +6774,7 @@ spv::Id TGlslangToSpvTraverser::convertGlslangStructToSpvType(const glslang::TTy
                 // so we must construct the chain of types up from the scalar bool.
                 if (glslangIntermediate->getSource() == glslang::EShSourceGlsl && explicitLayout != glslang::ElpNone &&
                     glslangMember.type->getBasicType() == glslang::EbtBool) {
-                    auto typeId = builder.makeBoolType();
-                    if (glslangMember.type->isVector()) {
-                        typeId = builder.makeVectorType(typeId, glslangMember.type->getVectorSize());
-                    }
-                    if (glslangMember.type->isArray()) {
-                        const auto* arraySizes = glslangMember.type->getArraySizes();
-                        int dims = arraySizes->getNumDims();
-                        for (int i = dims - 1; i >= 0; --i) {
-                            spv::Id size = builder.makeIntConstant(arraySizes->getDimSize(i));
-                            typeId = builder.makeArrayType(typeId, size, 0);
-                        }
-                    }
-                    debugInfo.debugTypeOverride = builder.getDebugType(typeId);
+                    debugInfo.debugTypeOverride = convertGlslangToDebugType(*glslangMember.type);
                 } else if (glslangMember.type->getQualifier().builtIn != glslang::EbvNone) {
                     // TODO - The built-in currently are not provide the correct line/column and spirv-val will validate these when using shaderDebugInfo
                     //
@@ -6183,43 +6795,99 @@ spv::Id TGlslangToSpvTraverser::convertGlslangStructToSpvType(const glslang::TTy
         }
     }
 
-    // For those whose storage is ResourceHeap or SamplerHeap, we needs to recursively add
-    // member decorator for inner structure member declaration with spec Constant.
-    spv::Id heapStructSize = 0;
-    if (qualifier.storage == glslang::EvqResourceHeap || qualifier.storage == glslang::EvqSamplerHeap ||
-        qualifier.layoutDescriptorInnerBlock) {
-        auto memberBaseOffset = builder.makeUintConstant(0);
-        int maxPlainDataTypeAlignment = 0;
-        spv::Id descTypeMaxAlignment = 0;
-        auto structLastMemberSize =
-            decorateDescHeapType(type, memberBaseOffset, descTypeMaxAlignment, maxPlainDataTypeAlignment);
-        auto structureUnaligned = builder.createSpecConstantOp(
-            spv::Op::OpIAdd, builder.makeUintType(32), {memberBaseOffset, structLastMemberSize}, {});
-        auto structurePadding = builder.createSpecConstantOp(
-            spv::Op::OpUMod, builder.makeUintType(32), {descTypeMaxAlignment, structureUnaligned}, {});
-        heapStructSize = builder.createSpecConstantOp(
-            spv::Op::OpIAdd, builder.makeUintType(32), {structureUnaligned, structurePadding}, {});
-        HeapMetaData meta = {heapStructSize, descTypeMaxAlignment, maxPlainDataTypeAlignment};
-        heapStructureTypeMetaData[&type] = meta;
+    // OffsetIdEXT must only be applied to members of structs where the struct
+    // contains at least one <<Descriptor,descriptor>> type.
+    const bool useDescHeapIdDecorations = qualifier.layoutDescriptorHeap &&
+        !type.getQualifier().descriptorHeapDescriptorNode && containsDescHeapDescriptorType(type);
+
+    // Prepare the layout ids before the struct, as required by OpMemberDecorateIdEXT.
+    std::vector<spv::Id> descHeapMemberOffsets;
+    if (useDescHeapIdDecorations) {
+        descHeapMemberOffsets = descHeapLayout.getOrCreateStructMemberOffsets(type);
+        if (useHeapOffsetDecoration(type)) {
+            spv::Id heapOffset = makeHeapOffsetId(type);
+            if (heapOffset != spv::NoResult) {
+                // Layout expressions allow narrow integers, but OffsetIdEXT requires 32 bits.
+                spv::Id offsetType = builder.getTypeId(heapOffset);
+                if (builder.getScalarTypeWidth(offsetType) < 32) {
+                    SpecConstantOpModeGuard specConstantMode(&builder);
+                    specConstantMode.turnOnSpecConstantOpMode();
+                    heapOffset = createIntWidthConversion(heapOffset, 0, builder.makeUintType(32), glslang::EbtUint,
+                                                          type.getQualifier().layoutHeapOffsetNode->getBasicType());
+                }
+
+                // Apply the heap offset only to this copy of the top-level member offsets.
+                // Nested layouts and array strides remain relative to their own base.
+                for (spv::Id& memberOffset : descHeapMemberOffsets) {
+                    if (builder.isConstantScalar(memberOffset) && builder.getConstantScalar(memberOffset) == 0)
+                        memberOffset = heapOffset;
+                    else
+                        memberOffset = builder.createSpecConstantOp(spv::Op::OpIAdd, builder.makeUintType(32),
+                                                                    {heapOffset, memberOffset}, {});
+                }
+            }
+        }
+    }
+
+    // A heap declaration may have already emitted this source struct's debug
+    // type without a physical SPIR-V type. Reuse it, and also cache types first
+    // encountered through the functional path for later heap declarations.
+    const bool cacheDebugType = options.emitNonSemanticShaderDebugInfo &&
+        glslangIntermediate->getSource() == glslang::EShSourceGlsl;
+    spv::Id debugType = spv::NoType;
+    const auto* sourceMembers = glslangIntermediate->getStructSource(glslangMembers);
+    if (cacheDebugType) {
+        const auto found = debugStructMap.find(sourceMembers);
+        if (found != debugStructMap.end())
+            debugType = found->second;
     }
 
     // Make the SPIR-V type
-    spv::Id spvType = builder.makeStructType(spvMembers, memberDebugInfo, type.getTypeName().c_str(), false);
+    spv::Id spvType = builder.makeStructType(spvMembers, memberDebugInfo, type.getTypeName().c_str(), false, debugType);
+    if (cacheDebugType)
+        debugStructMap[sourceMembers] = builder.getDebugType(spvType);
     if (! HasNonLayoutQualifiers(type, qualifier))
         structMap[explicitLayout][qualifier.layoutMatrix][glslangMembers] = spvType;
 
-    // Keep decoration data order after spv structure type.
-    if (qualifier.storage == glslang::EvqResourceHeap || qualifier.storage == glslang::EvqSamplerHeap ||
-        qualifier.layoutDescriptorInnerBlock) {
-        heapStructureTypeSize[spvType] = heapStructSize;
-        for (unsigned int i = 0; i < spvMembers.size(); i++) {
-            builder.addMemberDecorationIdEXT(spvType, i, spv::Decoration::OffsetIdEXT, {heapStructureMemberOffsets[i]});
-        }
-        heapStructureMemberOffsets.clear();
-    }
-
     // Decorate it
-    decorateStructType(type, glslangMembers, explicitLayout, qualifier, spvType, spvMembers);
+    if (useDescHeapIdDecorations) {
+        // Only the top-level heap layout struct represents a resourceheap/samplerheap block.
+        // If its last member is a runtime array, Vulkan still requires the struct type to
+        // carry Block/BufferBlock; nested heap member structs should not get this decoration.
+        const bool isTopLevelHeapStruct =
+            qualifier.storage == glslang::EvqResourceHeap ||
+            qualifier.storage == glslang::EvqSamplerHeap;
+        if (isTopLevelHeapStruct && glslangIntermediate->getSpv().vulkan > 0 && !spvMembers.empty() &&
+            builder.getOpCode(spvMembers.back()) == spv::Op::OpTypeRuntimeArray) {
+            builder.addDecoration(spvType, TranslateBlockDecoration(qualifier.storage,
+                                  glslangIntermediate->usingStorageBuffer()));
+        }
+
+        assert(descHeapMemberOffsets.size() == glslangMembers->size());
+        for (int member = 0; member < (int)glslangMembers->size() && member < (int)spvMembers.size(); ++member) {
+            glslang::TType& glslangMember = *(*glslangMembers)[member].type;
+
+            // Decorate offset.
+            builder.addMemberDecorationIdEXT(spvType, member, spv::Decoration::OffsetIdEXT,
+                                             {descHeapMemberOffsets[member]});
+
+            // Decorate matrix layout.
+            glslang::TQualifier memberQualifier = glslangMember.getQualifier();
+            InheritQualifiers(memberQualifier, qualifier);
+            if (!glslangMember.isMatrix() || memberQualifier.layoutMatrix == glslang::ElmNone)
+                continue;
+
+            builder.addMemberDecoration(spvType, member,
+                                        TranslateLayoutDecoration(glslangMember, memberQualifier.layoutMatrix));
+            builder.addMemberDecoration(spvType, member, spv::Decoration::MatrixStride,
+                                        getMatrixStride(glslangMember, glslang::ElpScalar, memberQualifier.layoutMatrix));
+        }
+    } else if (qualifier.layoutDescriptorHeap) {
+        if (!type.getQualifier().descriptorHeapDescriptorNode)
+            decorateStructType(type, glslangMembers, glslang::ElpScalar, qualifier, spvType, spvMembers);
+    } else {
+        decorateStructType(type, glslangMembers, explicitLayout, qualifier, spvType, spvMembers);
+    }
 
     for (int i = 0; i < (int)deferredForwardPointers.size(); ++i) {
         auto it = deferredForwardPointers[i];
@@ -6229,124 +6897,383 @@ spv::Id TGlslangToSpvTraverser::convertGlslangStructToSpvType(const glslang::TTy
     return spvType;
 }
 
-// Return not aligned size of current type.
-spv::Id TGlslangToSpvTraverser::decorateDescHeapType(
-    const glslang::TType& type,
-    spv::Id &memberBaseOffset,
-    spv::Id &descTypeAlignment,
-    int& maxPlainDataAlignment)
+// Keep access to the traverser state needed to emit layout ids.
+DescHeapLayoutEmitter::DescHeapLayoutEmitter(TGlslangToSpvTraverser& traverser)
+    : traverser(traverser)
 {
-    glslang::TLayoutPacking explicitLayout = glslang::ElpScalar;
-    auto selectMaxRsrcTyAlign = [&](spv::Id typeSize) {
-        if (descTypeAlignment != 0) {
-            auto compareInst = builder.createSpecConstantOp(spv::Op::OpUGreaterThan, builder.makeBoolType(),
-                                                            {descTypeAlignment, typeSize}, {});
-            auto selectMaxAlign = builder.createSpecConstantOp(spv::Op::OpSelect, builder.makeUintType(32),
-                                                               {compareInst, descTypeAlignment, typeSize}, {});
-            descTypeAlignment = selectMaxAlign;
-        } else
-            descTypeAlignment = typeSize;
-    };
+}
 
-    // Get or calculate following info ordered.
-    //  Member Type | Type size | Type alignment within current structure | Type offset.
-    // PS. resource blocks declared within a structure will not be processed as a normal declaration before,
-    //  and its' size is dependent on constantSizeOfEXT op, so we won't trigger it as a normal structure here.
-    bool isArray = type.isArray();
-    if (type.isStruct() && !type.getQualifier().layoutDescriptorInnerBlock) {
-        // 1. Structure type is processed from inner to higher level.
-        //    If member is a sturcture, it will be processed earlier,
-        //    parent structure could just load early results.
-        if (heapStructureTypeMetaData.find(&type) != heapStructureTypeMetaData.end()) {
-            auto metadata = heapStructureTypeMetaData[&type];
-            selectMaxRsrcTyAlign(metadata.maxRsrcTypeAlignment);
-            maxPlainDataAlignment = std::max(metadata.maxPlainDataAlignment, maxPlainDataAlignment);
-            return metadata.typeStride;
-        }
-        //  For other nested structure, it would be declared before its parent,
-        //  so it should be directly returned a result in above check.
+// Return true when this type is a descriptor payload in a descriptor heap.
+bool DescHeapLayoutEmitter::isDescriptorPayload(const glslang::TType& type) const
+{
+    if (type.isArray()) {
+        glslang::TType elementTy(type, 0);
+        return isDescriptorPayload(elementTy);
+    }
+
+    return type.getQualifier().descriptorHeapDescriptorNode;
+}
+
+// Return true when this type or a nested member contains a descriptor payload.
+bool DescHeapLayoutEmitter::containsDescriptorPayload(const glslang::TType& type) const
+{
+    if (isDescriptorPayload(type))
+        return true;
+
+    if (type.isArray()) {
+        // The element can be a struct containing descriptor payload members.
+        glslang::TType elementTy(type, 0);
+        return containsDescriptorPayload(elementTy);
+    }
+
+    if (type.isStruct()) {
         const glslang::TTypeList* structTyList = type.getStruct();
-        spv::Id previousTypeSize = 0;
-        auto currentOffset = memberBaseOffset;
-        for (int i = 0; i < (int)structTyList->size(); i++) {
-            // Get offset :
-            // OffsetsBase = default ? 0 : OffsetInLayout;
-            // OffsetsBase = OffsetsBase + previousOffset + previousPadding.
-            const glslang::TType& memberTy = *(*structTyList)[i].type;
-            spv::Id typeSize = decorateDescHeapType(memberTy, currentOffset, descTypeAlignment, maxPlainDataAlignment);
-            // 2. Get each member's unaligned offset, padding and aligned offset.
-            //    As this function is processed recursively, from bottom to upper, so in here,
-            //    non-structure member's alignment should have been known.
-            if (i != 0) {
-                auto offsetNotAligned = builder.createSpecConstantOp(spv::Op::OpIAdd, builder.makeUintType(32),
-                                                                     {currentOffset, previousTypeSize}, {});
-                auto offsetPadding = builder.createSpecConstantOp(spv::Op::OpUMod, builder.makeUintType(32),
-                                                                  {typeSize, offsetNotAligned}, {});
-                currentOffset = builder.createSpecConstantOp(spv::Op::OpIAdd, builder.makeUintType(32),
-                                                             {offsetNotAligned, offsetPadding}, {});
-            }
-            heapStructureMemberOffsets.push_back(currentOffset);
-            previousTypeSize = typeSize;
+        for (const auto& member : *structTyList) {
+            if (containsDescriptorPayload(*member.type))
+                return true;
         }
-        // 3. Structure level, get max resource type's alignment, max plain data alignment and final
-        //    structure inner alignment.
-        // Get compared result for alignment within whole structure.
-        spv::Id maxPlainAlignmentSize = builder.makeIntConstant(maxPlainDataAlignment);
-
-        // Select biggest alignemnt size between desc types and plain old types.
-        selectMaxRsrcTyAlign(maxPlainAlignmentSize);
-        memberBaseOffset = currentOffset;
-
-        // Now, return generates size of the MaterialData type
-        // Get structure level unaligned offset, padding and final offset outside.
-        return previousTypeSize;
     }
 
-    // Following are normal types, structures/blocks have been processed in above part.
-    // Normal type or member type within a structure.
-    bool useConstantSizeOf =
-        ((type.getQualifier().isUniformOrBuffer() && type.getQualifier().layoutDescriptorHeap) ||
-         type.isImage() || type.isTexture() || type.isTensorARM() || type.getBasicType() == glslang::EbtAccStruct);
+    return false;
+}
 
-    // Get single type and layout info.
-    int elemCurrentOffset, elemAlignedSize;
-    int memberSize, dummyStride, typeAlignment;
-    spv::Id spvType = 0; 
-    if (isArray) {
-        glslang::TType elemTy(type, 0);
-        elemTy.clearArraySizes();
-        if (!useConstantSizeOf) {
-            typeAlignment = glslangIntermediate->getMemberAlignment(
-                elemTy, memberSize, dummyStride, glslang::ElpScalar, elemTy.getQualifier().layoutMatrix == glslang::ElmRowMajor);
-            updateMemberOffset(elemTy, elemTy, elemCurrentOffset, elemAlignedSize, explicitLayout, elemTy.getQualifier().layoutMatrix);
-            elemAlignedSize *= type.getCumulativeArraySize();
-        }
-        spvType = convertGlslangToSpvType(elemTy);
+// Return the heap size id for one non-array value.
+spv::Id DescHeapLayoutEmitter::getOrCreateValueSize(const glslang::TType& type)
+{
+    assert(!type.isArray());
+    if (type.isStruct() && !isDescriptorPayload(type) && containsDescriptorPayload(type))
+        return getOrCreateStructSize(type);
+
+    auto cachedSize = valueSizeCache.find(&type);
+    if (cachedSize != valueSizeCache.end())
+        return cachedSize->second;
+
+    spv::Id size = computeValueSize(type);
+    return valueSizeCache.emplace(&type, size).first->second;
+}
+
+// Return the placement alignment id for one non-array value.
+spv::Id DescHeapLayoutEmitter::getOrCreateValueAlignment(const glslang::TType& type)
+{
+    assert(!type.isArray());
+    if (type.isStruct() && !isDescriptorPayload(type) && containsDescriptorPayload(type))
+        return getOrCreateStructAlignment(type);
+
+    auto cachedAlignment = valueAlignmentCache.find(&type);
+    if (cachedAlignment != valueAlignmentCache.end())
+        return cachedAlignment->second;
+
+    spv::Id alignment = computeValueAlignment(type);
+    return valueAlignmentCache.emplace(&type, alignment).first->second;
+}
+
+// Return the total heap size id for a sized array.
+spv::Id DescHeapLayoutEmitter::getOrCreateArraySize(const glslang::TType& arrayType)
+{
+    assert(arrayType.isArray());
+    auto cachedSize = arraySizeCache.find(&arrayType);
+    if (cachedSize != arraySizeCache.end())
+        return cachedSize->second;
+
+    spv::Id size = spv::NoResult;
+    if (!containsDescriptorPayload(arrayType)) {
+        int scalarSize;
+        int stride;
+        traverser.glslangIntermediate->getMemberAlignment(
+            arrayType, scalarSize, stride, glslang::ElpScalar,
+            arrayType.getQualifier().layoutMatrix == glslang::ElmRowMajor);
+        size = makeUint(scalarSize);
+    } else if (!arrayType.isImplicitlySizedArray()) {
+        std::vector<spv::Id> strides = getOrCreateArrayStrides(arrayType);
+        assert(!strides.empty());
+        size = makeSpecOp(spv::Op::OpIMul,
+                          {strides.back(), traverser.makeArraySizeId(*arrayType.getArraySizes(), 0)});
+    }
+    // Runtime arrays do not have a finite total size.
+
+    return arraySizeCache.emplace(&arrayType, size).first->second;
+}
+
+// Return the placement alignment id for an array member.
+spv::Id DescHeapLayoutEmitter::getOrCreateArrayAlignment(const glslang::TType& arrayType)
+{
+    assert(arrayType.isArray());
+    auto cachedAlignment = arrayAlignmentCache.find(&arrayType);
+    if (cachedAlignment != arrayAlignmentCache.end())
+        return cachedAlignment->second;
+
+    spv::Id alignment = spv::NoResult;
+    if (!containsDescriptorPayload(arrayType)) {
+        int size;
+        int stride;
+        int scalarAlignment = traverser.glslangIntermediate->getMemberAlignment(
+            arrayType, size, stride, glslang::ElpScalar,
+            arrayType.getQualifier().layoutMatrix == glslang::ElmRowMajor);
+        alignment = makeUint(scalarAlignment);
     } else {
-        if (!useConstantSizeOf) {
-            typeAlignment = glslangIntermediate->getMemberAlignment(
-                type, memberSize, dummyStride, glslang::ElpScalar, type.getQualifier().layoutMatrix == glslang::ElmRowMajor);
-            updateMemberOffset(type, type, elemCurrentOffset, elemAlignedSize, explicitLayout, type.getQualifier().layoutMatrix);
-        }
-        spvType = convertGlslangToSpvType(type);
+        glslang::TType elementTy;
+        getInnermostArrayElementType(arrayType, elementTy);
+        alignment = computeValueAlignment(elementTy);
     }
 
-    // Get alignment and type size.
-    spv::Id typeSize = 0;
-    if (useConstantSizeOf) {
-        typeSize = builder.createConstantSizeOfEXT(spvType);
-        // For resource type, needs to check current's largest alignment to select.
-        // New parent structure's alignment is equal to:
-        //     maxInnerAlignment = currentAlignment > maxInnerAlignment
-        //                                            ? currentAlignment
-        //                                            : maxInnerAlignment;
-        selectMaxRsrcTyAlign(typeSize);
+    return arrayAlignmentCache.emplace(&arrayType, alignment).first->second;
+}
+
+// Return ArrayStrideIdEXT operand ids from inner dimension to outer dimension.
+std::vector<spv::Id> DescHeapLayoutEmitter::getOrCreateArrayStrides(
+    const glslang::TType& arrayType)
+{
+    assert(arrayType.isArray());
+    auto cachedStrides = arrayStridesCache.find(&arrayType);
+    if (cachedStrides != arrayStridesCache.end())
+        return cachedStrides->second;
+
+    std::vector<spv::Id> strides;
+    if (!containsDescriptorPayload(arrayType)) {
+        int size;
+        int stride;
+        traverser.glslangIntermediate->getMemberAlignment(
+            arrayType, size, stride, glslang::ElpScalar,
+            arrayType.getQualifier().layoutMatrix == glslang::ElmRowMajor);
+        if (stride > 0)
+            strides.push_back(makeUint(stride));
     } else {
-        typeSize = builder.makeIntConstant(elemAlignedSize);
-        maxPlainDataAlignment = std::max(typeAlignment, maxPlainDataAlignment);
+        glslang::TType elementTy;
+        getInnermostArrayElementType(arrayType, elementTy);
+        spv::Id stride = spv::NoResult;
+        if (isDescriptorPayload(arrayType) &&
+            arrayType.getQualifier().layoutDescriptorStride != glslang::TQualifier::layoutDescriptorStrideEnd)
+            stride = makeUint(arrayType.getQualifier().layoutDescriptorStride);
+        else if (isDescriptorPayload(arrayType) &&
+                 arrayType.getQualifier().layoutDescriptorSize != glslang::TQualifier::layoutDescriptorSizeEnd)
+            stride = makeUint(arrayType.getQualifier().layoutDescriptorSize);
+        else
+            stride = computeValueSize(elementTy);
+        const glslang::TArraySizes* arraySizes = arrayType.getArraySizes();
+        for (int dim = arraySizes->getNumDims() - 1; dim >= 0; --dim) {
+            strides.push_back(stride);
+            if (dim > 0)
+                stride = makeSpecOp(spv::Op::OpIMul, {stride, traverser.makeArraySizeId(*arraySizes, dim)});
+        }
     }
 
-    return typeSize;
+    return arrayStridesCache.emplace(&arrayType, strides).first->second;
+}
+
+// Create a 32-bit unsigned constant id.
+spv::Id DescHeapLayoutEmitter::makeUint(unsigned value)
+{
+    return traverser.builder.makeUintConstant(value);
+}
+
+// Create a 32-bit unsigned layout expression, folding ordinary constant operands.
+spv::Id DescHeapLayoutEmitter::makeSpecOp(spv::Op op,
+    const std::vector<spv::Id>& operands)
+{
+    return traverser.builder.createSpecConstantOp(op, traverser.builder.makeUintType(32), operands, {});
+}
+
+// Return the byte footprint id for a struct member.
+spv::Id DescHeapLayoutEmitter::getMemberSize(const glslang::TType& memberType)
+{
+    if (!memberType.isArray())
+        return getOrCreateValueSize(memberType);
+
+    spv::Id arraySize = getOrCreateArraySize(memberType);
+    if (arraySize != spv::NoResult)
+        return arraySize;
+
+    // Runtime arrays have no finite footprint. The stride fallback is only
+    // valid for the legal last-member case.
+    assert(memberType.isImplicitlySizedArray());
+    std::vector<spv::Id> strides = getOrCreateArrayStrides(memberType);
+    assert(!strides.empty());
+    return strides.back();
+}
+
+// Return the placement alignment id for a struct member.
+spv::Id DescHeapLayoutEmitter::getMemberAlignment(const glslang::TType& memberType)
+{
+    return memberType.isArray() ? getOrCreateArrayAlignment(memberType) :
+                                  getOrCreateValueAlignment(memberType);
+}
+
+// Return member offset ids relative to the start of this struct.
+std::vector<spv::Id> DescHeapLayoutEmitter::getOrCreateStructMemberOffsets(
+    const glslang::TType& structType)
+{
+    assert(structType.isStruct());
+
+    const glslang::TTypeList* structTyList = structType.getStruct();
+    auto cachedOffsets = structMemberOffsetsCache.find(structTyList);
+    if (cachedOffsets != structMemberOffsetsCache.end())
+        return cachedOffsets->second;
+
+    std::vector<spv::Id> memberOffsets;
+    memberOffsets.reserve(structTyList->size());
+
+    const glslang::TType* previousMemberTy = nullptr;
+    spv::Id currentOffset = makeUint(0);
+    for (int i = 0; i < (int)structTyList->size(); ++i) {
+        const glslang::TType& memberTy = *(*structTyList)[i].type;
+        const glslang::TQualifier& memberQualifier = memberTy.getQualifier();
+
+        if (memberQualifier.hasOffset())
+            currentOffset = makeUint(memberQualifier.layoutOffset);
+        else if (previousMemberTy != nullptr)
+            currentOffset = makeSpecOp(spv::Op::OpIAdd, {currentOffset, getMemberSize(*previousMemberTy)});
+
+        if ((!memberQualifier.hasOffset() && previousMemberTy != nullptr) || memberQualifier.hasAlign()) {
+            spv::Id alignment = getMemberAlignment(memberTy);
+            if (memberQualifier.hasAlign())
+                alignment = traverser.builder.createSpecConstantSelectMax(alignment,
+                                                                          makeUint(memberQualifier.layoutAlign));
+            currentOffset = traverser.builder.createSpecConstantAlignTo(currentOffset, alignment);
+        }
+
+        memberOffsets.push_back(currentOffset);
+
+        previousMemberTy = &memberTy;
+    }
+
+    return structMemberOffsetsCache.emplace(structTyList, memberOffsets).first->second;
+}
+
+// Return the max member alignment id for a descriptor-containing struct.
+spv::Id DescHeapLayoutEmitter::getOrCreateStructAlignment(
+    const glslang::TType& structType)
+{
+    assert(structType.isStruct());
+
+    const glslang::TTypeList* structTyList = structType.getStruct();
+    auto cachedAlignment = structAlignmentCache.find(structTyList);
+    if (cachedAlignment != structAlignmentCache.end())
+        return cachedAlignment->second;
+
+    spv::Id alignment = spv::NoResult;
+    for (int i = 0; i < (int)structTyList->size(); ++i) {
+        spv::Id memberAlignment = getMemberAlignment(*(*structTyList)[i].type);
+        alignment = alignment == spv::NoResult ? memberAlignment :
+            traverser.builder.createSpecConstantSelectMax(alignment, memberAlignment);
+    }
+
+    if (alignment == spv::NoResult)
+        alignment = makeUint(1);
+
+    return structAlignmentCache.emplace(structTyList, alignment).first->second;
+}
+
+// Return the padded heap size id for a descriptor-containing struct.
+spv::Id DescHeapLayoutEmitter::getOrCreateStructSize(const glslang::TType& structType)
+{
+    assert(structType.isStruct());
+
+    const glslang::TTypeList* structTyList = structType.getStruct();
+    auto cachedSize = structSizeCache.find(structTyList);
+    if (cachedSize != structSizeCache.end())
+        return cachedSize->second;
+
+    spv::Id size = spv::NoResult;
+    if (structTyList->empty()) {
+        size = makeUint(0);
+    } else {
+        std::vector<spv::Id> memberOffsets = getOrCreateStructMemberOffsets(structType);
+        const glslang::TType& lastMemberTy = *structTyList->back().type;
+        spv::Id rawSize = makeSpecOp(spv::Op::OpIAdd, {memberOffsets.back(), getMemberSize(lastMemberTy)});
+        size = traverser.builder.createSpecConstantAlignTo(rawSize, getOrCreateStructAlignment(structType));
+    }
+
+    return structSizeCache.emplace(structTyList, size).first->second;
+}
+
+// Compute the heap size id without writing the TType* value-size cache.
+spv::Id DescHeapLayoutEmitter::computeValueSize(const glslang::TType& type)
+{
+    assert(!type.isArray());
+
+    if (isDescriptorPayload(type)) {
+        if (type.getQualifier().layoutDescriptorSize != glslang::TQualifier::layoutDescriptorSizeEnd)
+            return makeUint(type.getQualifier().layoutDescriptorSize);
+        return traverser.builder.createConstantSizeOfEXT(traverser.convertGlslangToSpvType(type));
+    }
+
+    if (type.isStruct() && containsDescriptorPayload(type))
+        return getOrCreateStructSize(type);
+
+    int size;
+    int stride;
+    int alignment = traverser.glslangIntermediate->getMemberAlignment(
+        type, size, stride, glslang::ElpScalar,
+        type.getQualifier().layoutMatrix == glslang::ElmRowMajor);
+    glslang::RoundToPow2(size, alignment);
+    return makeUint(size);
+}
+
+// Compute the alignment id without writing the TType* value-alignment cache.
+spv::Id DescHeapLayoutEmitter::computeValueAlignment(const glslang::TType& type)
+{
+    assert(!type.isArray());
+
+    if (isDescriptorPayload(type))
+        return computeValueSize(type);
+
+    if (type.isStruct() && containsDescriptorPayload(type))
+        return getOrCreateStructAlignment(type);
+
+    int size;
+    int stride;
+    int alignment = traverser.glslangIntermediate->getMemberAlignment(
+        type, size, stride, glslang::ElpScalar,
+        type.getQualifier().layoutMatrix == glslang::ElmRowMajor);
+    return makeUint(alignment);
+}
+
+// Fill a local non-array element type for an array type.
+void DescHeapLayoutEmitter::getInnermostArrayElementType(const glslang::TType& arrayType,
+                                                         glslang::TType& elementType) const
+{
+    assert(arrayType.isArray());
+
+    // Peel array dimensions on this local copy only.
+    glslang::TType arrayElementTy(arrayType, 0);
+    elementType.shallowCopy(arrayElementTy);
+    if (elementType.isArray())
+        elementType.clearArraySizes();
+}
+
+// Return true only when the type itself is a descriptor heap payload. Arrays are
+// unwrapped so descriptor arrays are treated as descriptor payloads too.
+bool TGlslangToSpvTraverser::isDescHeapDescriptorType(const glslang::TType& type) const
+{
+    if (type.isArray()) {
+        glslang::TType elementTy(type, 0);
+        return isDescHeapDescriptorType(elementTy);
+    }
+
+    return type.getQualifier().descriptorHeapDescriptorNode;
+}
+
+// Return true when this type or any nested array/struct member contains a
+// descriptor heap payload. This decides whether heap Id decorations are needed.
+bool TGlslangToSpvTraverser::containsDescHeapDescriptorType(const glslang::TType& type) const
+{
+    if (isDescHeapDescriptorType(type))
+        return true;
+
+    if (type.isArray()) {
+        glslang::TType elementTy(type, 0);
+        return containsDescHeapDescriptorType(elementTy);
+    }
+
+    if (type.isStruct()) {
+        const glslang::TTypeList* structTyList = type.getStruct();
+        for (const auto& member : *structTyList) {
+            if (containsDescHeapDescriptorType(*member.type))
+                return true;
+        }
+    }
+
+    return false;
 }
 
 void TGlslangToSpvTraverser::decorateStructType(const glslang::TType& type,
@@ -6364,7 +7291,7 @@ void TGlslangToSpvTraverser::decorateStructType(const glslang::TType& type,
         glslang::TType& glslangMember = *(*glslangMembers)[i].type;
         int member = i;
         if (type.getBasicType() == glslang::EbtBlock) {
-            member = memberRemapper[glslangTypeToIdMap[glslangMembers]][i];
+            member = memberRemapper[glslangMembers][i];
             if (filterMember(glslangMember))
                 continue;
         }
@@ -6481,7 +7408,7 @@ void TGlslangToSpvTraverser::decorateStructType(const glslang::TType& type,
     builder.addDecoration(spvType, TranslateLayoutDecoration(type, qualifier.layoutMatrix));
     const auto basicType = type.getBasicType();
     const auto typeStorageQualifier = type.getQualifier().storage;
-    if (basicType == glslang::EbtBlock) {
+    if (basicType == glslang::EbtBlock || qualifier.isBufferType()) {
         builder.addDecoration(spvType, TranslateBlockDecoration(typeStorageQualifier, glslangIntermediate->usingStorageBuffer()));
     } else if (basicType == glslang::EbtStruct && glslangIntermediate->getSpv().vulkan > 0) {
         const auto hasRuntimeArray = !spvMembers.empty() && builder.getOpCode(spvMembers.back()) == spv::Op::OpTypeRuntimeArray;
@@ -6498,7 +7425,7 @@ void TGlslangToSpvTraverser::decorateStructType(const glslang::TType& type,
         builder.addCapability(spv::Capability::PushConstantBanksNV);
         builder.addDecoration(spvType, spv::Decoration::BankNV, qualifier.layoutBank);
     }
-  
+
     if (qualifier.hasHitObjectShaderRecordEXT())
         builder.addDecoration(spvType, spv::Decoration::HitObjectShaderRecordBufferEXT);
 }
@@ -6512,11 +7439,15 @@ spv::Id TGlslangToSpvTraverser::makeArraySizeId(const glslang::TArraySizes& arra
     // First, see if this is sized with a node, meaning a specialization constant:
     glslang::TIntermTyped* specNode = arraySizes.getDimNode(dim);
     if (specNode != nullptr) {
+        // Evaluating a type's size must not replace its caller's access chain.
+        const auto savedAccessChain = builder.getAccessChain();
         builder.clearAccessChain();
         SpecConstantOpModeGuard spec_constant_op_mode_setter(&builder);
         spec_constant_op_mode_setter.turnOnSpecConstantOpMode();
         specNode->traverse(this);
-        return accessChainLoad(specNode->getAsTyped()->getType());
+        const spv::Id size = accessChainLoad(specNode->getAsTyped()->getType());
+        builder.setAccessChain(savedAccessChain);
+        return size;
     }
 
     // Otherwise, need a compile-time (front end) size, get it:
@@ -6530,6 +7461,37 @@ spv::Id TGlslangToSpvTraverser::makeArraySizeId(const glslang::TArraySizes& arra
     } else {
         return builder.makeUintConstant(size);
     }
+}
+
+// OffsetIdEXT requires a constant offset and a struct containing descriptors.
+// Runtime offsets and heaps without descriptors still need a shifted base pointer.
+bool TGlslangToSpvTraverser::useHeapOffsetDecoration(const glslang::TType& type) const
+{
+    const glslang::TQualifier& qualifier = type.getQualifier();
+    return (qualifier.storage == glslang::EvqResourceHeap || qualifier.storage == glslang::EvqSamplerHeap) &&
+           (qualifier.layoutHeapOffsetNode == nullptr || qualifier.layoutHeapOffsetNode->getQualifier().isConstant()) &&
+           containsDescHeapDescriptorType(type);
+}
+
+// Turn a structured descriptor heap_offset into an id.
+spv::Id TGlslangToSpvTraverser::makeHeapOffsetId(const glslang::TType& type)
+{
+    const glslang::TQualifier& qualifier = type.getQualifier();
+    if (qualifier.layoutHeapOffsetNode != nullptr) {
+        spv::Builder::AccessChain savedAccessChain = builder.getAccessChain();
+        builder.clearAccessChain();
+
+        qualifier.layoutHeapOffsetNode->traverse(this);
+        spv::Id heapOffset = accessChainLoad(qualifier.layoutHeapOffsetNode->getType());
+
+        builder.setAccessChain(savedAccessChain);
+        return heapOffset;
+    }
+
+    if (qualifier.layoutHeapOffset != 0)
+        return builder.makeUintConstant(qualifier.layoutHeapOffset);
+
+    return spv::NoResult;
 }
 
 // Wrap the builder's accessChainLoad to:
@@ -6718,8 +7680,10 @@ void TGlslangToSpvTraverser::multiTypeStore(const glslang::TType& type, spv::Id 
 // whether std140 or std430 rules should be applied.
 glslang::TLayoutPacking TGlslangToSpvTraverser::getExplicitLayout(const glslang::TType& type) const
 {
-    // has to be a block
-    if (type.getBasicType() != glslang::EbtBlock)
+    // Has to be a block. buffer_type is represented as a struct use in the AST,
+    // but its payload still follows uniform/buffer block layout rules.
+    if (type.getBasicType() != glslang::EbtBlock &&
+        !type.getQualifier().isBufferType())
         return glslang::ElpNone;
 
     // has to be a uniform or buffer block or task in/out blocks
@@ -6842,6 +7806,11 @@ void TGlslangToSpvTraverser::updateMemberOffset(const glslang::TType& structType
         }
     }
 
+    // Heap offsets are computed here rather than by fixBlockUniformOffsets.
+    // Preserve explicit alignment for heap structs containing only data.
+    if (structType.getQualifier().layoutDescriptorHeap && memberType.getQualifier().hasAlign())
+        memberAlignment = std::max(memberAlignment, memberType.getQualifier().layoutAlign);
+
     // Bump up to member alignment
     glslang::RoundToPow2(currentOffset, memberAlignment);
 
@@ -6951,12 +7920,18 @@ void TGlslangToSpvTraverser::makeFunctions(const glslang::TIntermSequence& glslF
         builder.setDebugSourceLocation(glslFunction->getLoc().line, glslFunction->getLoc().getFilename());
 
         if (isShaderEntryPoint(glslFunction)) {
+            shaderEntry->setFunctionControl(TranslateFunctionControl(glslFunction->getFunctionControl()));
             // For HLSL, the entry function is actually a compiler generated function to resolve the difference of
             // entry function signature between HLSL and SPIR-V. So we don't emit debug information for that.
             if (glslangIntermediate->getSource() != glslang::EShSourceHlsl) {
                 builder.setupFunctionDebugInfo(shaderEntry, glslangIntermediate->getEntryPointMangledName().c_str(),
                                                std::vector<spv::Id>(), // main function has no param
                                                std::vector<char const*>());
+                if (options.emitNonSemanticShaderDebugInfo &&
+                    options.compilerSignature != nullptr && options.commandLineArguments != nullptr) {
+                    builder.makeDebugEntryPoint(shaderEntry, options.compilerSignature, options.commandLineArguments,
+                                                options.currentWorkingDirectory);
+                }
             }
             continue;
         }
@@ -7009,6 +7984,7 @@ void TGlslangToSpvTraverser::makeFunctions(const glslang::TIntermSequence& glslF
             TranslatePrecisionDecoration(glslFunction->getType()), convertGlslangToSpvType(glslFunction->getType()),
             glslFunction->getName().c_str(), convertGlslangLinkageToSpv(glslFunction->getLinkType()), paramTypes,
             paramDecorations, &functionBlock);
+        function->setFunctionControl(TranslateFunctionControl(glslFunction->getFunctionControl()));
         builder.setupFunctionDebugInfo(function, glslFunction->getName().c_str(), paramTypes, paramNames);
         if (implicitThis)
             function->setImplicitThis();
@@ -7235,7 +8211,8 @@ void TGlslangToSpvTraverser::translateArguments(const glslang::TIntermAggregate&
                 glslangArguments[i]->getAsSymbolNode() && glslangArguments[i-1]->getAsSymbolNode() &&
                 glslangArguments[i]->getAsSymbolNode()->getId() == glslangArguments[i-1]->getAsSymbolNode()->getId()) {
                 // Reuse the id if possible
-                arguments.push_back(arguments[i-1]);
+                spv::Id id = arguments[i-1];
+                arguments.push_back(id);
             } else {
                 arguments.push_back(accessChainLoad(glslangArguments[i]->getAsTyped()->getType()));
             }
@@ -7298,7 +8275,10 @@ spv::Id TGlslangToSpvTraverser::createImageTextureFunctionCall(glslang::TIntermO
         ((cracked.query && node->getOp() != glslang::EOpTextureQueryLod) || cracked.fragMask || cracked.fetch)) {
         params.sampler = builder.createUnaryOp(spv::Op::OpImage, builder.getImageType(params.sampler), params.sampler);
         if (imageType.getQualifier().isNonUniform()) {
-            builder.addDecoration(params.sampler, spv::Decoration::NonUniformEXT);
+            auto& extensions = glslangIntermediate->getRequestedExtensions();
+            if (extensions.find("GL_EXT_descriptor_heap") == extensions.end()) {
+                builder.addDecoration(params.sampler, spv::Decoration::NonUniformEXT);
+            }
         }
     }
     // Check for queries
@@ -7560,7 +8540,10 @@ spv::Id TGlslangToSpvTraverser::createImageTextureFunctionCall(glslang::TIntermO
 
             spv::Id pointer = builder.createOp(imgTexelOp, resultTypeId, operands);
             if (imageType.getQualifier().nonUniform) {
-                builder.addDecoration(pointer, spv::Decoration::NonUniformEXT);
+                auto& extensions = glslangIntermediate->getRequestedExtensions();
+                if (extensions.find("GL_EXT_descriptor_heap") == extensions.end()) {
+                    builder.addDecoration(pointer, spv::Decoration::NonUniformEXT);
+                }
             }
 
             std::vector<spv::Id> operands;
@@ -7822,6 +8805,40 @@ spv::Id TGlslangToSpvTraverser::createImageTextureFunctionCall(glslang::TIntermO
         }
     }
 
+    if (cracked.gather) {
+        spv::GatherModes mode = spv::GatherModes::Max;
+        switch (node->getOp()) {
+        case glslang::EOpTextureGather4x1QCOM:
+        case glslang::EOpTextureGather4x1OffsetQCOM:
+            mode = spv::GatherModes::Gather4x1QCOM;
+            break;
+        case glslang::EOpTextureGatherDQCOM:
+        case glslang::EOpTextureGatherDOffsetQCOM:
+            mode = spv::GatherModes::GatherDQCOM;
+            break;
+        case glslang::EOpTextureGatherH2QCOM:
+        case glslang::EOpTextureGatherH2OffsetQCOM:
+            mode = spv::GatherModes::GatherH2QCOM;
+            break;
+        case glslang::EOpTextureGatherV2QCOM:
+        case glslang::EOpTextureGatherV2OffsetQCOM:
+            mode = spv::GatherModes::GatherV2QCOM;
+            break;
+        default:
+            break;
+        }
+
+        if (mode != spv::GatherModes::Max) {
+          if (mode == spv::GatherModes::Gather4x1QCOM) {
+            builder.addCapability(spv::Capability::ImageGatherLinearQCOM);
+          } else {
+            builder.addCapability(spv::Capability::ImageGatherExtendedModesQCOM);
+          }
+          builder.addExtension(spv::E_SPV_QCOM_image_processing3);
+          params.gatherMode = builder.makeIntConstant(unsigned(mode));
+        }
+    }
+
     // nonprivate
     if (imageType.getQualifier().nonprivate) {
         params.nonprivate = true;
@@ -8029,6 +9046,13 @@ spv::Id TGlslangToSpvTraverser::createBinaryOperation(glslang::TOperator op, OpD
     case glslang::EOpOuterProduct:
         binOp = spv::Op::OpOuterProduct;
         needMatchingVectors = false;
+        break;
+    case glslang::EOpDot:
+        if (typeProxy == glslang::EbtBFloat16) {
+            builder.addExtension(spv::E_SPV_KHR_bfloat16);
+            builder.addCapability(spv::Capability::BFloat16DotProductKHR);
+        }
+        binOp = spv::Op::OpDot;
         break;
 
     case glslang::EOpDiv:
@@ -8543,16 +9567,43 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
     case glslang::EOpUnpackUint4x16:
     case glslang::EOpPackFloat2x16:
     case glslang::EOpUnpackFloat2x16:
+    case glslang::EOpUnpackFloat2xE2M1:
+    case glslang::EOpUnpackFloat4xE2M1:
+    case glslang::EOpUnpackFloat8xE2M1:
+    case glslang::EOpUnpackFloat16xE2M1:
+    case glslang::EOpPackFloat2xE2M1:
+    case glslang::EOpPackFloat4xE2M1:
+    case glslang::EOpPackFloat8xE2M1:
+    case glslang::EOpPackFloat16xE2M1:
+    case glslang::EOpUnpackFloat4xE3M2:
+    case glslang::EOpUnpackFloat8xE3M2:
+    case glslang::EOpUnpackFloat16xE3M2:
+    case glslang::EOpPackFloat4xE3M2:
+    case glslang::EOpPackFloat8xE3M2:
+    case glslang::EOpPackFloat16xE3M2:
+    case glslang::EOpUnpackFloat4xE2M3:
+    case glslang::EOpUnpackFloat8xE2M3:
+    case glslang::EOpUnpackFloat16xE2M3:
+    case glslang::EOpPackFloat4xE2M3:
+    case glslang::EOpPackFloat8xE2M3:
+    case glslang::EOpPackFloat16xE2M3:
+
         unaryOp = spv::Op::OpBitcast;
         break;
 
     case glslang::EOpDPdx:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdx;
         break;
     case glslang::EOpDPdy:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdy;
         break;
     case glslang::EOpFwidth:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpFwidth;
         break;
 
@@ -8577,21 +9628,33 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
         break;
 
     case glslang::EOpDPdxFine:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdxFine;
         break;
     case glslang::EOpDPdyFine:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdyFine;
         break;
     case glslang::EOpFwidthFine:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpFwidthFine;
         break;
     case glslang::EOpDPdxCoarse:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdxCoarse;
         break;
     case glslang::EOpDPdyCoarse:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpDPdyCoarse;
         break;
     case glslang::EOpFwidthCoarse:
+        if (typeProxy == glslang::EbtFloat16)
+            builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
         unaryOp = spv::Op::OpFwidthCoarse;
         break;
     case glslang::EOpRayQueryProceed:
@@ -8611,6 +9674,26 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
         break;
     case glslang::EOpRayQueryGetIntersectionCandidateAABBOpaque:
         unaryOp = spv::Op::OpRayQueryGetIntersectionCandidateAABBOpaqueKHR;
+        break;
+    case glslang::EOpGetInstanceCustomIndexAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetInstanceCustomIndexAtLevelAMDX;
+        break;
+    case glslang::EOpGetInstanceIdAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetInstanceIdAtLevelAMDX;
+        break;
+    case glslang::EOpGetObjectToWorldAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetObjectToWorldAtLevelAMDX;
+        break;
+    case glslang::EOpGetWorldToObjectAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetWorldToObjectAtLevelAMDX;
         break;
     case glslang::EOpInterpolateAtCentroid:
         if (typeProxy == glslang::EbtFloat16)
@@ -8883,10 +9966,14 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
         break;
 
     case glslang::EOpHitObjectGetCurrentTimeNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         unaryOp = spv::Op::OpHitObjectGetCurrentTimeNV;
         break;
 
     case glslang::EOpHitObjectGetCurrentTimeEXT:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         unaryOp = spv::Op::OpHitObjectGetCurrentTimeEXT;
         break;
 
@@ -8974,7 +10061,7 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
     if (libCall >= 0) {
         std::vector<spv::Id> args;
         args.push_back(operand);
-        id = builder.createBuiltinCall(typeId, extBuiltins >= 0 ? extBuiltins : stdBuiltins, libCall, args);
+        id = builder.createBuiltinCall(typeId, extBuiltins >= 0 ? (spv::Id)extBuiltins : stdBuiltins, libCall, args);
     } else {
         id = builder.createUnaryOp(unaryOp, typeId, operand);
     }
@@ -9052,19 +10139,56 @@ spv::Id TGlslangToSpvTraverser::createIntWidthConversion(spv::Id operand, int ve
         type = builder.makeCooperativeMatrixTypeWithSameShape(type, destType);
     }
 
+    if (convOp == spv::Op::OpUConvert && specConstUConvertNeedsWorkaround()) {
+        return createSpecConstUConvert(type, operand, vectorSize, GetNumBits(operandBasicType), width);
+    }
+
     return builder.createUnaryOp(convOp, type, operand);
 }
 
+// OpUConvert only became a valid specialization constant operation in SPIR-V 1.4.
+bool TGlslangToSpvTraverser::specConstUConvertNeedsWorkaround()
+{
+    return builder.isInSpecConstCodeGenMode() &&
+           glslangIntermediate->getSpv().spv < glslang::EShTargetSpv_1_4;
+}
+
+// OpSConvert is valid in every version, and only differs from OpUConvert when widening,
+// where it brings in copies of the sign bit that have to be masked off.
+spv::Id TGlslangToSpvTraverser::createSpecConstUConvert(spv::Id typeId, spv::Id operand, int vectorSize,
+                                                       int operandWidth, int resultWidth)
+{
+    spv::Id result = builder.createUnaryOp(spv::Op::OpSConvert, typeId, operand);
+    if (resultWidth <= operandWidth)
+        return result;
+
+    const spv::Id maskType = builder.makeUintType(resultWidth);
+    const unsigned long long maskValue = (1ull << operandWidth) - 1;
+    spv::Id mask = resultWidth == 64 ? builder.makeInt64Constant(maskType, maskValue, false)
+                                     : builder.makeIntConstant(maskType, static_cast<unsigned>(maskValue), false);
+    mask = makeSmearedConstant(mask, vectorSize);
+    return builder.createBinOp(spv::Op::OpBitwiseAnd, typeId, result, mask);
+}
+
 spv::Id TGlslangToSpvTraverser::createConversion(glslang::TOperator op, OpDecorations& decorations, spv::Id destType,
-                                                 spv::Id operand, glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType)
+                                                 spv::Id operand, glslang::TBasicType resultBasicType, glslang::TBasicType operandBasicType,
+                                                 bool sameCoopMatUse)
 {
     spv::Op convOp = spv::Op::OpNop;
     spv::Id zero = 0;
     spv::Id one = 0;
 
-    int vectorSize = builder.isVectorType(destType) ? builder.getNumTypeComponents(destType) : 0;
+    int vectorSize = builder.isVectorType(destType) ? builder.getNumTypeComponents(destType) : 0u;
 
     if (IsOpNumericConv(op) || op == glslang::EOpConstructSaturated) {
+        if (builder.isCooperativeMatrixType(destType)) {
+            if (!sameCoopMatUse) {
+                enableCoopMatConversions();
+            }
+            auto result = createCoopMatConversion(destType, operand, resultBasicType, operandBasicType, sameCoopMatUse, false);
+            return result;
+        }
+
         if (isTypeSignedInt(operandBasicType) && isTypeFloat(resultBasicType)) {
             convOp = spv::Op::OpConvertSToF;
         }
@@ -9192,6 +10316,9 @@ spv::Id TGlslangToSpvTraverser::createConversion(glslang::TOperator op, OpDecora
         zero = makeSmearedConstant(zero, vectorSize);
         one  = makeSmearedConstant(one, vectorSize);
         result = builder.createTriOp(convOp, destType, operand, one, zero);
+    } else if (convOp == spv::Op::OpUConvert && specConstUConvertNeedsWorkaround()) {
+        result = createSpecConstUConvert(destType, operand, vectorSize, GetNumBits(operandBasicType),
+                                         GetNumBits(resultBasicType));
     } else
         result = builder.createUnaryOp(convOp, destType, operand);
 
@@ -9313,7 +10440,7 @@ spv::Id TGlslangToSpvTraverser::createAtomicOperation(glslang::TOperator op, spv
     case glslang::EOpAtomicExchange:
     case glslang::EOpImageAtomicExchange:
     case glslang::EOpAtomicCounterExchange:
-        if ((typeProxy == glslang::EbtFloat16) && 
+        if ((typeProxy == glslang::EbtFloat16) &&
             (opType.getVectorSize() == 2 || opType.getVectorSize() == 4)) {
                 builder.addExtension(spv::E_SPV_NV_shader_atomic_fp16_vector);
                 builder.addCapability(spv::Capability::AtomicFloat16VectorNV);
@@ -10244,6 +11371,26 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
             return 0;
         }
         break;
+    case glslang::EOpControlBarrierArriveEXT:
+    case glslang::EOpControlBarrierWaitEXT:
+        {
+            builder.addExtension(spv::E_SPV_EXT_split_barrier);
+            builder.addCapability(spv::Capability::SplitBarrierEXT);
+            // This is for the extended controlBarrierArrive/Wait functions, with four operands.
+            // The unextended controlBarrierArrive/controlBarrierWait() go through createNoArgOperation.
+            assert(operands.size() == 4);
+            auto const executionScope = (spv::Scope)builder.getConstantScalar(operands[0]);
+            auto const memoryScope = (spv::Scope)builder.getConstantScalar(operands[1]);
+            auto const semantics = (spv::MemorySemanticsMask)(builder.getConstantScalar(operands[2]) | builder.getConstantScalar(operands[3]));
+            builder.createSplitControlBarrier((op == glslang::EOpControlBarrierArriveEXT ? spv::Op::OpControlBarrierArriveEXT
+                                               : spv::Op::OpControlBarrierWaitEXT),
+                                              executionScope, memoryScope, semantics);
+            if (anySet(semantics, spv::MemorySemanticsMask::OutputMemoryKHR)) {
+                builder.addCapability(spv::Capability::VulkanMemoryModelKHR);
+            }
+            return 0;
+        }
+        break;
     case glslang::EOpMemoryBarrier:
         {
             // This is for the extended memoryBarrier function, with three operands.
@@ -10543,6 +11690,31 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         typeId = builder.makeMatrixType(builder.makeFloatType(32), 4, 3);
         opCode = spv::Op::OpRayQueryGetIntersectionWorldToObjectKHR;
         break;
+    case glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceIdAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionObjectToWorldAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionWorldToObjectAtLevelAMDX;
+        break;
     case glslang::EOpRayQueryGetIntersectionSpherePositionNV:
         typeId = builder.makeVectorType(builder.makeFloatType(32), 3);
         opCode = spv::Op::OpRayQueryGetIntersectionSpherePositionNV;
@@ -10585,21 +11757,29 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         builder.createNoResultOp(spv::Op::OpHitObjectTraceRayEXT, operands);
         return 0;
     case glslang::EOpHitObjectTraceRayMotionNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectTraceRayMotionNV, operands);
         return 0;
     case glslang::EOpHitObjectTraceRayMotionEXT:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectTraceRayMotionEXT, operands);
         return 0;
     case glslang::EOpHitObjectRecordHitNV:
         builder.createNoResultOp(spv::Op::OpHitObjectRecordHitNV, operands);
         return 0;
     case glslang::EOpHitObjectRecordHitMotionNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectRecordHitMotionNV, operands);
         return 0;
     case glslang::EOpHitObjectRecordHitWithIndexNV:
         builder.createNoResultOp(spv::Op::OpHitObjectRecordHitWithIndexNV, operands);
         return 0;
     case glslang::EOpHitObjectRecordHitWithIndexMotionNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectRecordHitWithIndexMotionNV, operands);
         return 0;
     case glslang::EOpHitObjectRecordMissNV:
@@ -10609,9 +11789,13 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         builder.createNoResultOp(spv::Op::OpHitObjectRecordMissEXT, operands);
         return 0;
     case glslang::EOpHitObjectRecordMissMotionNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectRecordMissMotionNV, operands);
         return 0;
     case glslang::EOpHitObjectRecordMissMotionEXT:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         builder.createNoResultOp(spv::Op::OpHitObjectRecordMissMotionEXT, operands);
         return 0;
     case glslang::EOpHitObjectExecuteShaderNV:
@@ -10761,10 +11945,14 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         opCode = spv::Op::OpHitObjectGetHitKindEXT;
         break;
     case glslang::EOpHitObjectGetCurrentTimeNV:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         typeId = builder.makeFloatType(32);
         opCode = spv::Op::OpHitObjectGetCurrentTimeNV;
         break;
     case glslang::EOpHitObjectGetCurrentTimeEXT:
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         typeId = builder.makeFloatType(32);
         opCode = spv::Op::OpHitObjectGetCurrentTimeEXT;
         break;
@@ -10843,6 +12031,8 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         return 0;
     }
     case glslang::EOpHitObjectTraceMotionReorderExecuteEXT: {
+        builder.addExtension(spv::E_SPV_NV_ray_tracing_motion_blur);
+        builder.addCapability(spv::Capability::RayTracingMotionBlurNV);
         if (operands.size() == 13) {
             builder.createNoResultOp(spv::Op::OpHitObjectTraceMotionReorderExecuteEXT, operands);
         } else {
@@ -10939,6 +12129,25 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
     case glslang::EOpTensorViewSetClipNV:
         opCode = spv::Op::OpTensorViewSetClipNV;
         break;
+    case glslang::EOpCooperativeMatrixGetCoordinateEXT:
+        opCode = spv::Op::OpCooperativeMatrixGetCoordinateEXT;
+        break;
+    case glslang::EOpBitcastExtractE2M1:
+    case glslang::EOpBitcastExtractE3M2:
+    case glslang::EOpBitcastExtractE2M3:
+        {
+            spv::Id scalarTypeId = op == glslang::EOpBitcastExtractE2M1 ? builder.makeFloatE2M1Type() :
+                                   op == glslang::EOpBitcastExtractE3M2 ? builder.makeFloatE3M2Type() : builder.makeFloatE2M3Type();
+            opCode = spv::Op::OpBitcastExtractEXT;
+            typeId = scalarTypeId;
+            if (builder.isVectorType(builder.getTypeId(operands[0]))) {
+                int vecSize = builder.getNumTypeComponents(builder.getTypeId(operands[0]));
+                typeId = builder.makeVectorType(typeId, vecSize);
+            }
+            builder.addExtension(spv::E_SPV_EXT_ocp_microscaling_types);
+            builder.addCapability(spv::Capability::BitcastExtractEXT);
+            break;
+        }
     default:
         return 0;
     }
@@ -10949,7 +12158,7 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
         // Construct the call arguments, without modifying the original operands vector.
         // We might need the remaining arguments, e.g. in the EOpFrexp case.
         std::vector<spv::Id> callArguments(operands.begin(), operands.begin() + consumedOperands);
-        id = builder.createBuiltinCall(typeId, extBuiltins >= 0 ? extBuiltins : stdBuiltins, libCall, callArguments);
+        id = builder.createBuiltinCall(typeId, extBuiltins >= 0 ? (spv::Id)extBuiltins : stdBuiltins, libCall, callArguments);
     } else if (opCode == spv::Op::OpDot && !isFloat) {
         // int dot(int, int)
         // NOTE: never called for scalar/vector1, this is turned into simple mul before this can be reached
@@ -11045,6 +12254,26 @@ spv::Id TGlslangToSpvTraverser::createNoArgOperation(glslang::TOperator op, spv:
                                             spv::MemorySemanticsMask::WorkgroupMemory |
                                             spv::MemorySemanticsMask::AcquireRelease);
         }
+        return 0;
+    case glslang::EOpControlBarrierArriveEXT:
+        builder.addExtension(spv::E_SPV_EXT_split_barrier);
+        builder.addCapability(spv::Capability::SplitBarrierEXT);
+        if (glslangIntermediate->usingVulkanMemoryModel()) {
+            builder.addCapability(spv::Capability::VulkanMemoryModelKHR);
+        }
+        builder.createSplitControlBarrier(spv::Op::OpControlBarrierArriveEXT, spv::Scope::Workgroup, spv::Scope::Workgroup,
+                                          spv::MemorySemanticsMask::WorkgroupMemory |
+                                          spv::MemorySemanticsMask::Release);
+        return 0;
+    case glslang::EOpControlBarrierWaitEXT:
+        builder.addExtension(spv::E_SPV_EXT_split_barrier);
+        builder.addCapability(spv::Capability::SplitBarrierEXT);
+        if (glslangIntermediate->usingVulkanMemoryModel()) {
+            builder.addCapability(spv::Capability::VulkanMemoryModelKHR);
+        }
+        builder.createSplitControlBarrier(spv::Op::OpControlBarrierWaitEXT, spv::Scope::Workgroup, spv::Scope::Workgroup,
+                                          spv::MemorySemanticsMask::WorkgroupMemory |
+                                          spv::MemorySemanticsMask::Acquire);
         return 0;
     case glslang::EOpMemoryBarrier:
         builder.createMemoryBarrier(memoryBarrierScope, spv::MemorySemanticsAllMemory |
@@ -11243,6 +12472,18 @@ spv::Id TGlslangToSpvTraverser::getSymbolId(const glslang::TIntermSymbol* symbol
         if (builtInVariableIds.end() != iter) {
             id = iter->second;
             symbolValues[symbol->getId()] = id;
+            if (needToRemapDescHeap && options.emitNonSemanticShaderDebugInfo) {
+                // Preserve each source declaration even though all views reuse
+                // one built-in. A heap view has no standalone OpVariable that
+                // can be used as a DebugGlobalVariable's location.
+                const auto savedAccessChain = builder.getAccessChain();
+                builder.setDebugSourceLocation(symbol->getLoc().line, symbol->getLoc().getFilename());
+                spv::Id debugTypeId = convertGlslangToDebugType(symbol->getType());
+                builder.setAccessChain(savedAccessChain);
+                builder.setDebugSourceLocation(symbol->getLoc().line, symbol->getLoc().getFilename());
+                builder.createDebugGlobalVariable(debugTypeId, symbol->getName().c_str(),
+                                                  builder.makeDebugInfoNone());
+            }
             if (forcedType.second != spv::NoType)
                 forceType[id] = forcedType.second;
             return id;
@@ -11272,8 +12513,15 @@ spv::Id TGlslangToSpvTraverser::getSymbolId(const glslang::TIntermSymbol* symbol
             builder.addDecoration(id, spv::Decoration::Component, symbol->getQualifier().layoutComponent);
         if (symbol->getQualifier().hasIndex())
             builder.addDecoration(id, spv::Decoration::Index, symbol->getQualifier().layoutIndex);
-        if (symbol->getType().getQualifier().hasSpecConstantId())
+        if (symbol->getType().getQualifier().hasSpecConstantId()) {
             builder.addDecoration(id, spv::Decoration::SpecId, symbol->getType().getQualifier().layoutSpecConstantId);
+            // GL_EXT_opacity_micromap_ray_query_mode: if gl_EnableOpacityMicromapEXT is materialized (i.e.
+            // it is read somewhere), remember its spec constant so finishSpv() references this same one for
+            // the OpacityMicromapIdKHR execution mode rather than synthesizing a duplicate SpecId.
+            if (glslangIntermediate->getEnableOpacityMicromapSpecId() != glslang::TQualifier::layoutNotSet &&
+                symbol->getName() == "gl_EnableOpacityMicromapEXT")
+                opacityMicromapEnableConstId = id;
+        }
         // atomic counters use this:
         if (symbol->getQualifier().hasOffset())
             builder.addDecoration(id, spv::Decoration::Offset, symbol->getQualifier().layoutOffset);
@@ -11587,6 +12835,11 @@ spv::Id TGlslangToSpvTraverser::createSpvConstant(const glslang::TIntermTyped& n
     // Its initializer should either be a sub tree with constant nodes, or a constant union array.
     if (auto* sn = node.getAsSymbolNode()) {
         spv::Id result;
+        // For -gV, make sure the initializer is generated as spec constant ops
+        // at module scope instead of as run-time instructions inside the current function.
+        SpecConstantOpModeGuard spec_constant_op_mode_setter(&builder);
+        if (sn->getType().getQualifier().isSpecConstant())
+            spec_constant_op_mode_setter.turnOnSpecConstantOpMode();
         if (auto* sub_tree = sn->getConstSubtree()) {
             // Traverse the constant constructor sub tree like generating normal run-time instructions.
             // During the AST traversal, if the node is marked as 'specConstant', SpecConstantOpModeGuard
@@ -11649,7 +12902,7 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
                 spvConsts.push_back(builder.makeIntConstant(zero ? 0 : consts[nextConst].getIConst()));
                 break;
             case glslang::EbtUint:
-                spvConsts.push_back(builder.makeUintConstant(zero ? 0 : consts[nextConst].getUConst()));
+                spvConsts.push_back(builder.makeUintConstant(zero ? 0u : consts[nextConst].getUConst()));
                 break;
             case glslang::EbtFloat:
                 spvConsts.push_back(builder.makeFloatConstant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
@@ -11674,10 +12927,10 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
                 spvConsts.push_back(builder.makeUint16Constant(zero ? 0 : consts[nextConst].getU16Const()));
                 break;
             case glslang::EbtInt64:
-                spvConsts.push_back(builder.makeInt64Constant(zero ? 0 : consts[nextConst].getI64Const()));
+                spvConsts.push_back(builder.makeInt64Constant(zero ? 0LL : consts[nextConst].getI64Const()));
                 break;
             case glslang::EbtUint64:
-                spvConsts.push_back(builder.makeUint64Constant(zero ? 0 : consts[nextConst].getU64Const()));
+                spvConsts.push_back(builder.makeUint64Constant(zero ? 0ULL : consts[nextConst].getU64Const()));
                 break;
             case glslang::EbtDouble:
                 spvConsts.push_back(builder.makeDoubleConstant(zero ? 0.0 : consts[nextConst].getDConst()));
@@ -11695,6 +12948,21 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
             case glslang::EbtFloatE4M3:
                 spvConsts.push_back(builder.makeFloatE4M3Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
                 break;
+            case glslang::EbtFloatE2M1:
+                spvConsts.push_back(builder.makeFloatE2M1Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
+                break;
+            case glslang::EbtFloatE3M2:
+                spvConsts.push_back(builder.makeFloatE3M2Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
+                break;
+            case glslang::EbtFloatE2M3:
+                spvConsts.push_back(builder.makeFloatE2M3Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
+                break;
+            case glslang::EbtFloatUE8M0:
+                spvConsts.push_back(builder.makeFloatUE8M0Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
+                break;
+            case glslang::EbtFloatMXINT8:
+                spvConsts.push_back(builder.makeFloatMXINT8Constant(zero ? 0.0F : (float)consts[nextConst].getDConst()));
+                break;
             default:
                 assert(0);
                 break;
@@ -11710,7 +12978,7 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
             scalar = builder.makeIntConstant(zero ? 0 : consts[nextConst].getIConst(), specConstant);
             break;
         case glslang::EbtUint:
-            scalar = builder.makeUintConstant(zero ? 0 : consts[nextConst].getUConst(), specConstant);
+            scalar = builder.makeUintConstant(zero ? 0u : consts[nextConst].getUConst(), specConstant);
             break;
         case glslang::EbtFloat:
             scalar = builder.makeFloatConstant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
@@ -11735,10 +13003,10 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
             scalar = builder.makeUint16Constant(zero ? 0 : consts[nextConst].getU16Const(), specConstant);
             break;
         case glslang::EbtInt64:
-            scalar = builder.makeInt64Constant(zero ? 0 : consts[nextConst].getI64Const(), specConstant);
+            scalar = builder.makeInt64Constant(zero ? 0LL : consts[nextConst].getI64Const(), specConstant);
             break;
         case glslang::EbtUint64:
-            scalar = builder.makeUint64Constant(zero ? 0 : consts[nextConst].getU64Const(), specConstant);
+            scalar = builder.makeUint64Constant(zero ? 0ULL : consts[nextConst].getU64Const(), specConstant);
             break;
         case glslang::EbtDouble:
             scalar = builder.makeDoubleConstant(zero ? 0.0 : consts[nextConst].getDConst(), specConstant);
@@ -11756,8 +13024,23 @@ spv::Id TGlslangToSpvTraverser::createSpvConstantFromConstUnionArray(const glsla
         case glslang::EbtFloatE4M3:
             scalar = builder.makeFloatE4M3Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
             break;
+        case glslang::EbtFloatE2M1:
+            scalar = builder.makeFloatE2M1Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
+            break;
+        case glslang::EbtFloatE3M2:
+            scalar = builder.makeFloatE3M2Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
+            break;
+        case glslang::EbtFloatE2M3:
+            scalar = builder.makeFloatE2M3Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
+            break;
+        case glslang::EbtFloatUE8M0:
+            scalar = builder.makeFloatUE8M0Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
+            break;
+        case glslang::EbtFloatMXINT8:
+            scalar = builder.makeFloatMXINT8Constant(zero ? 0.0F : (float)consts[nextConst].getDConst(), specConstant);
+            break;
         case glslang::EbtReference:
-            scalar = builder.makeUint64Constant(zero ? 0 : consts[nextConst].getU64Const(), specConstant);
+            scalar = builder.makeUint64Constant(zero ? 0ULL : consts[nextConst].getU64Const(), specConstant);
             scalar = builder.createUnaryOp(spv::Op::OpBitcast, typeId, scalar);
             break;
         case glslang::EbtString:
@@ -11922,6 +13205,17 @@ spv::Id TGlslangToSpvTraverser::getExtBuiltins(const char* name)
     }
 }
 
+void TGlslangToSpvTraverser::enableCoopMatConversions()
+{
+    if (glslangIntermediate->usingCoopMatMaint1()) {
+        builder.addCapability(spv::Capability::CooperativeMatrixConversionsEXT);
+        builder.addExtension(spv::E_SPV_EXT_cooperative_matrix_maintenance1);
+    } else {
+        builder.addCapability(spv::Capability::CooperativeMatrixConversionsNV);
+        builder.addExtension(spv::E_SPV_NV_cooperative_matrix2);
+    }
+}
+
 } // end anonymous namespace
 
 namespace glslang {
@@ -12036,8 +13330,8 @@ void GlslangToSpv(const TIntermediate& intermediate, std::vector<unsigned int>& 
     // If from HLSL, run spirv-opt to "legalize" the SPIR-V for Vulkan
     // eg. forward and remove memory writes of opaque types.
     bool prelegalization = intermediate.getSource() == EShSourceHlsl;
-    if ((prelegalization || options->optimizeSize) && !options->disableOptimizer) {
-        SpirvToolsTransform(intermediate, spirv, logger, options);
+    if ((prelegalization || options->optimizeSize || options->optimizePerformance) && !options->disableOptimizer) {
+        SpirvToolsTransform(intermediate, spirv, logger, options, prelegalization);
         prelegalization = false;
     }
     else if (options->stripDebugInfo) {

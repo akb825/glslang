@@ -136,7 +136,7 @@ protected:
 void SpirvStream::validate()
 {
     size = (int)stream.size();
-    if (size < 4)
+    if (size < 5)
         Kill(out, "stream is too short");
 
     // Magic number
@@ -180,8 +180,13 @@ void SpirvStream::processInstructions()
         ++word;
 
         // Presence of full instruction
+        if (wordCount == 0)
+            Kill(out, "instruction has a zero word count");
         if (nextInst > size)
             Kill(out, "stream instruction terminated too early");
+        if (wordCount <
+            1u + InstructionDesc[enumCast(opCode)].hasType() + InstructionDesc[enumCast(opCode)].hasResult())
+            Kill(out, "instruction word count too small");
 
         // Base for computing number of operands; will be updated as more is learned
         unsigned numOperands = wordCount - 1;
@@ -198,6 +203,9 @@ void SpirvStream::processInstructions()
         if (InstructionDesc[enumCast(opCode)].hasResult()) {
             resultId = stream[word++];
             --numOperands;
+
+            if (resultId >= bound)
+                Kill(out, "Bad <id>");
 
             // save instruction for future reference
             idInstruction[resultId] = instructionStart;
@@ -284,6 +292,9 @@ void SpirvStream::outputMask(OperandClass operandClass, unsigned mask)
 
 void SpirvStream::disassembleImmediates(int numOperands)
 {
+    if (word + numOperands > size)
+        Kill(out, "operand runs off the end of the stream");
+
     for (int i = 0; i < numOperands; ++i) {
         out << stream[word++];
         if (i < numOperands - 1)
@@ -293,6 +304,9 @@ void SpirvStream::disassembleImmediates(int numOperands)
 
 void SpirvStream::disassembleIds(int numOperands)
 {
+    if (word + numOperands > size)
+        Kill(out, "operand runs off the end of the stream");
+
     for (int i = 0; i < numOperands; ++i) {
         outputId(stream[word++]);
         if (i < numOperands - 1)
@@ -309,6 +323,8 @@ std::pair<int, std::string> SpirvStream::decodeString()
     bool done = false;
 
     do {
+        if (wordPos >= size)
+            Kill(out, "string operand runs off the end of the stream");
         unsigned int content = stream[wordPos];
         for (int charCount = 0; charCount < 4; ++charCount) {
             c = content & 0xff;
@@ -358,6 +374,27 @@ void SpirvStream::disassembleInstruction(Id resultId, Id /*typeId*/, Op opCode, 
 
     out << (OpcodeString((int)opCode) + 2);  // leave out the "Op"
 
+    // Opcodes handled specially below read fixed operands without consulting numOperands
+    int minOperands = 0;
+    switch (opCode) {
+    case Op::OpLoopMerge:
+    case Op::OpSelectionMerge:
+    case Op::OpTypeInt:
+    case Op::OpTypeFloat:
+        minOperands = 1;
+        break;
+    case Op::OpTypeVector:
+        minOperands = 2;
+        break;
+    case Op::OpTypeImage:
+        minOperands = 7;
+        break;
+    default:
+        break;
+    }
+    if (numOperands < minOperands)
+        Kill(out, "instruction has too few operands");
+
     if (opCode == Op::OpLoopMerge || opCode == Op::OpSelectionMerge)
         nextNestedControl = stream[word];
     else if (opCode == Op::OpBranchConditional || opCode == Op::OpSwitch) {
@@ -382,6 +419,8 @@ void SpirvStream::disassembleInstruction(Id resultId, Id /*typeId*/, Op opCode, 
                 break;
             case Op::OpTypeFloat:
                 switch (stream[word]) {
+                case 4:
+                case 6:
                 case 8:
                 case 16:
                     if (numOperands > 1) {
@@ -396,6 +435,21 @@ void SpirvStream::disassembleInstruction(Id resultId, Id /*typeId*/, Op opCode, 
                             break;
                         case (int)spv::FPEncoding::Float8E5M2EXT:
                             idDescriptor[resultId] = "floate5m2_t";
+                            break;
+                        case (int)spv::FPEncoding::Float4E2M1EXT:
+                            idDescriptor[resultId] = "floate2m1_t";
+                            break;
+                        case (int)spv::FPEncoding::Float6E3M2EXT:
+                            idDescriptor[resultId] = "floate3m2_t";
+                            break;
+                        case (int)spv::FPEncoding::Float6E2M3EXT:
+                            idDescriptor[resultId] = "floate2m3_t";
+                            break;
+                        case (int)spv::FPEncoding::Float8UnsignedE8M0EXT:
+                            idDescriptor[resultId] = "floatue8m0_t";
+                            break;
+                        case (int)spv::FPEncoding::MXInt8EXT:
+                            idDescriptor[resultId] = "floatmxint8_t";
                             break;
                         }
                     } else {
@@ -418,6 +472,8 @@ void SpirvStream::disassembleInstruction(Id resultId, Id /*typeId*/, Op opCode, 
                 idDescriptor[resultId] = "ptr";
                 break;
             case Op::OpTypeVector:
+                if (stream[word] >= bound)
+                    Kill(out, "Bad <id>");
                 if (idDescriptor[stream[word]].size() > 0) {
                     if (idDescriptor[stream[word]].substr(0,2) == "bf") {
                         idDescriptor[resultId].append(idDescriptor[stream[word]].begin(), idDescriptor[stream[word]].begin() + 2);
